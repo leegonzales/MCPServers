@@ -129,6 +129,18 @@ describe("veo_generate_video", () => {
         assert.equal(rig.fake.creates().length, 1);
     });
 
+    it("warns that money may be spent when a failed create call is no clear refusal", async () => {
+        const warning = /may have started and may cost money/;
+        for (const unclear of [{ status: 503, json: { error: { message: "overloaded" } } }, { drop: true }]) {
+            rig.fake.create = () => unclear;
+            const { text, isError } = await rig.call("veo_generate_video", { prompt: "a kite" });
+            assert.ok(isError);
+            assert.match(text, warning);
+        }
+        rig.fake.create = () => ({ status: 402, json: [{ error: { message: "no credit" } }] });
+        assert.doesNotMatch((await rig.call("veo_generate_video", { prompt: "a kite" })).text, warning);
+    });
+
     it("shows Google's reason when the API refuses the call", async () => {
         // The live API puts the error in a list, and the SDK then leaves the reason out.
         rig.fake.create = () => ({

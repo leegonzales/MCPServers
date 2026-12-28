@@ -14,7 +14,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const SERVER = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
 
 export const TEST_KEY = "test-key-not-real-0123456789";
-export const CLIP = Buffer.from("not really an mp4");
+/** The start of an MP4 file; the server looks no further. */
+export const CLIP = Buffer.from("\0\0\0\x18ftypisom and so on", "latin1");
 
 /** An interaction as the REST API returns it. */
 export function interaction(id, status, video, extra = {}) {
@@ -34,8 +35,8 @@ export const inlineClip = { data: CLIP.toString("base64") };
 /**
  * Starts the fake API and the server. Replace `fake.create`, `fake.get`,
  * `fake.file` or `fake.download` to script an answer; each returns
- * `{ status, json }` or `{ status, bytes }`. With `cut: true` the connection
- * breaks after the first bytes.
+ * `{ status, json }` or `{ status, bytes }`, with `location` for a redirect. With
+ * `cut: true` the connection breaks after the first bytes, with `drop: true` at once.
  */
 export async function startRig(env = { GOOGLE_API_KEY: TEST_KEY }) {
     let count = 0;
@@ -72,6 +73,10 @@ export async function startRig(env = { GOOGLE_API_KEY: TEST_KEY }) {
         } else if (pathname.includes("/files/")) {
             answer = fake.file(`files/${last}`);
         }
+        if (answer.drop) {
+            res.destroy();
+            return;
+        }
         if (answer.cut) {
             res.writeHead(200, { "content-type": "video/mp4", "content-length": "1000000" });
             res.write(answer.bytes, () => setTimeout(() => res.destroy(), 100));
@@ -79,8 +84,9 @@ export async function startRig(env = { GOOGLE_API_KEY: TEST_KEY }) {
         }
         res.writeHead(answer.status ?? 200, {
             "content-type": answer.bytes ? "video/mp4" : "application/json",
+            ...(answer.location && { location: answer.location }),
         });
-        res.end(answer.bytes ?? JSON.stringify(answer.json));
+        res.end(answer.bytes ?? JSON.stringify(answer.json ?? {}));
     });
     await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
 

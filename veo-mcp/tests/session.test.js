@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as path from "node:path";
 import { CLIP, TEST_KEY, inlineClip, interaction, savedPath, startRig } from "./helpers/fake-google.js";
 
@@ -58,6 +59,30 @@ describe("background, status, history and cleanup", () => {
         assert.ok(fs.existsSync(savedPath(text)));
     });
 
+    it("names the operation and the cost when polling fails", async () => {
+        rig.fake.create = () => ({ json: interaction("v1_p", "in_progress") });
+        rig.fake.get = () => ({ status: 403, json: [{ error: { message: "denied for now" } }] });
+        const waiting = await rig.call("veo_generate_video", { prompt: "a kite" });
+        const checked = await rig.call("veo_check_operation_status", { operationId: "v1_p" });
+        for (const { text, isError } of [waiting, checked]) {
+            assert.ok(isError);
+            assert.match(text, /denied for now/);
+            assert.match(text, /may still finish and cost money/);
+            assert.match(text, /operation ID v1_p/);
+        }
+        rig.fake.get = (id) => ({ json: interaction(id, "completed", inlineClip) });
+        assert.ok(!(await rig.call("veo_check_operation_status", { operationId: "v1_p" })).isError);
+    });
+
+    it("says that the file is gone when it was deleted after the generation", async () => {
+        const file = savedPath((await rig.call("veo_generate_video", { prompt: "a kite" })).text);
+        fs.rmSync(file);
+        const { text, isError } = await rig.call("veo_check_operation_status", { operationId: "v1_1" });
+        assert.ok(isError);
+        assert.match(text, /file is gone/);
+        assert.ok(text.includes(file));
+    });
+
     it("says so when the operation is unknown", async () => {
         const { text, isError } = await rig.call("veo_check_operation_status", { operationId: "v1_none" });
         assert.ok(isError);
@@ -90,6 +115,43 @@ describe("download by address", () => {
         assert.deepEqual(fs.readFileSync(savedPath(text)), CLIP);
         const download = rig.fake.requests.at(-1);
         assert.match(download.url, /\/files\/abc-123:download\?alt=media$/);
+    });
+
+    it("follows a redirect, but gives the key only to the API host", async () => {
+        const seen = [];
+        const storage = http.createServer((req, res) => {
+            seen.push(req.headers);
+            res.end(CLIP);
+        });
+        await new Promise((resolve) => storage.listen(0, "127.0.0.1", resolve));
+        rig.fake.create = () => ({ json: interaction("v1_r", "completed", { uri }) });
+        rig.fake.download = (name) =>
+            name === "abc-123:download"
+                ? { status: 302, location: "/v1beta/files/moved:download" }
+                : { status: 302, location: `http://127.0.0.1:${storage.address().port}/clip` };
+        const { text, isError } = await rig.call("veo_generate_video", { prompt: "a kite" });
+        storage.closeAllConnections();
+        await new Promise((resolve) => storage.close(resolve));
+
+        assert.ok(!isError, text);
+        assert.deepEqual(fs.readFileSync(savedPath(text)), CLIP);
+        assert.equal(rig.fake.requests.at(-1).headers["x-goog-api-key"], TEST_KEY);
+        assert.equal(seen.length, 1);
+        assert.ok(!JSON.stringify(seen).includes(TEST_KEY));
+    });
+
+    it("refuses an answer that is empty or no MP4", async () => {
+        for (const video of [{ uri }, { data: Buffer.from("<html>sorry</html>").toString("base64") }]) {
+            for (const bytes of [Buffer.alloc(0), Buffer.from("<html>sorry</html>")]) {
+                rig.fake.create = () => ({ json: interaction("v1_n", "completed", video) });
+                rig.fake.download = () => ({ bytes });
+                const { text, isError } = await rig.call("veo_generate_video", { prompt: "a kite" });
+                assert.ok(isError, text);
+                assert.match(text, /not an MP4 video/);
+                assert.match(text, /v1_n/);
+            }
+        }
+        assert.deepEqual(fs.readdirSync(rig.outputDir), []);
     });
 
     it("keeps the paid clip reachable when the download fails or breaks off", async () => {

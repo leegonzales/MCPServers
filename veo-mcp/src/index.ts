@@ -177,22 +177,29 @@ type JobRequest = Omit<Job, "operationId" | "started" | "prompt"> & {
 async function generate(request: JobRequest, background: boolean): Promise<string> {
     const { input, label, previous, format, ...rest } = request;
     const ai = getClient();
-    let interaction = await ai.interactions.create(
-        {
-            model: MODEL,
-            input,
-            background: true,
-            previous_interaction_id: previous,
-            response_format: {
-                type: "video",
-                delivery: "uri", // needed above 4 MB
-                resolution: request.resolution,
-                ...format,
+    let interaction: Interactions.Interaction = await ai.interactions
+        .create(
+            {
+                model: MODEL,
+                input,
+                background: true,
+                previous_interaction_id: previous,
+                response_format: {
+                    type: "video",
+                    delivery: "uri", // needed above 4 MB
+                    resolution: request.resolution,
+                    ...format,
+                },
             },
-        },
-        // The SDK repeats a failed call by default, and each one can be billed.
-        { retries: { strategy: "none" } }
-    );
+            // The SDK repeats a failed call by default, and each one can be billed.
+            { retries: { strategy: "none" } }
+        )
+        .catch((error) => {
+            if (isRefusal(error)) throw error;
+            throw new Error(
+                `${errorText(error)}\nGoogle did not clearly refuse this, so a generation may have started and may cost money. Check your usage at https://aistudio.google.com/ before you try again.`
+            );
+        });
 
     const job: Job = { ...rest, prompt: label, operationId: interaction.id, started: Date.now() };
     pendingJobs.set(job.operationId, job);
@@ -204,13 +211,31 @@ async function generate(request: JobRequest, background: boolean): Promise<strin
     while (isRunning(interaction)) {
         if (Date.now() - job.started > MAX_WAIT_MS) {
             throw new Error(
-                `The video is not ready after ${MAX_WAIT_MS / 60_000} minutes. Use veo_check_operation_status with operation ID ${job.operationId}.`
+                `The video is not ready after ${MAX_WAIT_MS / 60_000} minutes. ${stillRunning(job)}`
             );
         }
         await sleep(POLL_INTERVAL_MS);
-        interaction = await ai.interactions.get(job.operationId);
+        interaction = await poll(ai, job);
     }
     return describeSaved(await finish(ai, job, interaction));
+}
+
+/** A 4xx answer means that nothing was started; 408 (timeout) does not. */
+function isRefusal(error: { status?: number }): boolean {
+    const status = error.status ?? 0;
+    return status >= 400 && status < 500 && status !== 408;
+}
+
+function stillRunning(job: Job): string {
+    return `The generation may still finish and cost money, so do not start it again. Use veo_check_operation_status with operation ID ${job.operationId}.`;
+}
+
+async function poll(ai: GoogleGenAI, job: Job): Promise<Interactions.Interaction> {
+    try {
+        return await ai.interactions.get(job.operationId);
+    } catch (error) {
+        throw new Error(`Could not check the generation: ${errorText(error)}\n${stillRunning(job)}`);
+    }
 }
 
 function isRunning(interaction: Interactions.Interaction): boolean {
@@ -236,11 +261,11 @@ async function finish(
     const file = path.join(OUTPUT_DIR, `${id}.mp4`);
     try {
         fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-        if (clip.data) {
-            fs.writeFileSync(file, Buffer.from(clip.data, "base64"));
-        } else {
-            await download(ai, clip.uri!, file);
+        const bytes = clip.data ? Buffer.from(clip.data, "base64") : await download(ai, clip.uri!);
+        if (bytes.toString("latin1", 4, 8) !== "ftyp") {
+            throw new Error(`what Google sent is not an MP4 video (${bytes.length} bytes)`);
         }
+        fs.writeFileSync(file, bytes);
     } catch (error) {
         fs.rmSync(file, { force: true });
         throw new Error(
@@ -259,7 +284,7 @@ async function finish(
  * in a header and only to the API host. Uses fetch because ai.files.download
  * ends the process when the connection breaks (@google/genai 3.12).
  */
-async function download(ai: GoogleGenAI, uri: string, file: string): Promise<void> {
+async function download(ai: GoogleGenAI, uri: string): Promise<Buffer> {
     const name = uri.match(/files\/[\w-]+/)?.[0];
     if (!name) throw new Error("the answer holds no file name");
     const deadline = Date.now() + MAX_WAIT_MS;
@@ -270,11 +295,22 @@ async function download(ai: GoogleGenAI, uri: string, file: string): Promise<voi
         if (Date.now() > deadline) throw new Error("the file did not become ready in time");
         await sleep(POLL_INTERVAL_MS);
     }
-    const response = await fetch(`${API_HOST}/v1beta/${name}:download?alt=media`, {
-        headers: { "x-goog-api-key": apiKeys()[0] },
-    });
-    if (!response.ok) throw new Error(`download failed with HTTP ${response.status}`);
-    fs.writeFileSync(file, Buffer.from(await response.arrayBuffer()));
+    // fetch would take the key along to another host, so redirects are followed here.
+    const api = new URL(API_HOST);
+    let url = new URL(`/v1beta/${name}:download?alt=media`, api);
+    for (let hop = 0; hop < 5; hop++) {
+        const headers: Record<string, string> =
+            url.origin === api.origin ? { "x-goog-api-key": apiKeys()[0] } : {};
+        const response = await fetch(url, { headers, redirect: "manual" });
+        const location = response.headers.get("location");
+        if (response.status >= 300 && response.status < 400 && location) {
+            url = new URL(location, url);
+            continue;
+        }
+        if (!response.ok) throw new Error(`download failed with HTTP ${response.status}`);
+        return Buffer.from(await response.arrayBuffer());
+    }
+    throw new Error("the download was redirected too often");
 }
 
 function describeSaved(video: GeneratedVideo): string {
@@ -506,16 +542,19 @@ server.registerTool(
     ({ operationId }) =>
         respond(async () => {
             const done = videoHistory.find((v) => v.operationId === operationId);
+            if (done && !fs.existsSync(done.path)) {
+                throw new Error(`The video was made, but its file is gone: ${done.path}`);
+            }
             if (done) return describeSaved(done);
 
             const job = pendingJobs.get(operationId);
             if (!job) {
                 throw new Error(
-                    `Unknown operation ID: ${operationId}. It failed, or it belongs to another session.`
+                    `Unknown operation ID: ${operationId}. It failed, its video was deleted, or it belongs to another session.`
                 );
             }
             const ai = getClient();
-            const interaction = await ai.interactions.get(operationId);
+            const interaction = await poll(ai, job);
             if (isRunning(interaction)) {
                 const elapsed = Math.round((Date.now() - job.started) / 1000);
                 return `Generation in progress after ${elapsed} s.\n\nOperation ID: ${operationId}\n${describe(job)}`;
