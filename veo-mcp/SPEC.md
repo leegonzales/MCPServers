@@ -1,5 +1,7 @@
 # Veo 3.1 MCP Server Specification
 
+> History: this describes the Veo version (1.x). Google has shut the Veo models down; see README.md for the current server.
+
 **Project:** veo-mcp
 **Companion to:** Veo3Prompter skill in AISkills
 **Pattern:** Mirrors nanobanana-mcp structure

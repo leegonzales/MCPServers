@@ -1,237 +1,122 @@
 # Veo MCP Server
 
-MCP server for AI video generation using Google Veo 3.1.
+MCP server that makes videos with sound, using Google Gemini Omni Flash
+(`gemini-omni-1.2-flash`).
 
-## Features
+The server and its tools keep the name "veo" so that existing settings work. The Veo
+models themselves are gone: Google shut them down in the Gemini API in 2026 and names
+Omni Flash as the replacement.
 
-- **Text-to-video generation** with native audio
-- **Image-to-video animation** - bring still images to life
-- **First/last frame transitions** - interpolate motion between two frames
-- **Video extension** - extend videos up to ~148 seconds (20 extensions)
-- **Background mode** - non-blocking generation with status polling
-- **Session history** - track all generated videos
-- **Cleanup tools** - manage disk space
+## Tools
 
-## Installation
+| Tool | What it does |
+|------|--------------|
+| `veo_generate_video` | Text to video |
+| `veo_generate_from_image` | Animate a still image |
+| `veo_generate_transition` | Video from a first frame to a last frame |
+| `veo_extend_video` | Continue a video by 3 to 10 seconds, 30 seconds in all |
+| `veo_edit_video` | Change a video with one sentence |
+| `veo_check_operation_status` | Check a background generation and save its video |
+| `veo_get_video_history` | List the videos of this session |
+| `veo_cleanup` | Delete videos of this session |
 
-### Quick Install (npx)
+Each answer names the file, the length, the resolution and the estimated price. Videos
+are MP4 files in `~/Documents/veo_generated/`.
+
+## Price
+
+You need an API key with billing.
+
+| Resolution | Dollars per second | 8 seconds |
+|------------|--------------------|-----------|
+| `360p` | 0.023 | 0.18 |
+| `720p` (default) | 0.07 | 0.56 |
+| `1080p` | 0.104 | 0.83 |
+| `4k` | 0.209 | 1.67 |
+
+The server works out the price from these rates and the length. Google also charges a
+little for input text, images and video, which is not in the estimate. Current prices:
+[Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing).
+
+## Install
+
+You need Node.js 22 or later, and an API key from
+[Google AI Studio](https://aistudio.google.com/).
 
 ```bash
-claude mcp add veo --env GEMINI_API_KEY=your-key-here -- npx -y veo-mcp
+git clone https://github.com/leegonzales/MCPServers.git
+cd MCPServers/veo-mcp
+npm ci --no-workspaces
+npm run build
 ```
 
-### Manual Setup
+`--no-workspaces` keeps the install inside this folder. Without it, npm can remove the
+installed packages of the other servers in the repository.
 
-Add to `~/.claude/settings.json`:
+Then add the server to Claude Code:
 
-```json
-{
-  "mcpServers": {
-    "veo": {
-      "command": "npx",
-      "args": ["-y", "veo-mcp"],
-      "env": {
-        "GEMINI_API_KEY": "your-api-key-here"
-      }
-    }
-  }
-}
+```bash
+claude mcp add veo-mcp --env GOOGLE_API_KEY=your-key-here -- node /path/to/MCPServers/veo-mcp/dist/index.js
 ```
 
-### Local Development
-
-```json
-{
-  "mcpServers": {
-    "veo": {
-      "command": "node",
-      "args": ["/path/to/veo-mcp/dist/index.js"],
-      "env": {
-        "GEMINI_API_KEY": "your-api-key-here"
-      }
-    }
-  }
-}
-```
-
-## Getting an API Key
-
-1. Go to [Google AI Studio](https://aistudio.google.com/)
-2. Sign in with your Google account
-3. Click "Get API Key" → "Create API Key"
-4. Copy and add to your configuration
-
-**Note:** The same `GEMINI_API_KEY` works for both image generation (Nano Banana) and video generation (Veo)!
-
-## Available Tools
-
-| Tool | Description |
-|------|-------------|
-| `veo_generate_video` | Generate video from text prompt |
-| `veo_generate_from_image` | Animate a still image with motion |
-| `veo_generate_transition` | Create video transitioning between two frames |
-| `veo_extend_video` | Extend a Veo-generated video by 7 seconds |
-| `veo_get_video_history` | List all videos generated in session |
-| `veo_check_operation_status` | Check status of background generation |
-| `veo_cleanup` | Delete generated videos to free disk space |
+The server reads `GOOGLE_API_KEY` or `GEMINI_API_KEY`. If both are set, it uses
+`GOOGLE_API_KEY`.
 
 ## Parameters
 
-### veo_generate_video
+`veo_generate_video`, `veo_generate_from_image` and `veo_generate_transition` share these:
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `prompt` | string | required | Detailed video description |
-| `model` | string | veo-3.1-generate-preview | Model to use |
-| `aspectRatio` | string | 16:9 | `16:9` (landscape) or `9:16` (portrait) |
-| `duration` | string | 8 | `4`, `6`, or `8` seconds |
-| `resolution` | string | 720p | `720p` or `1080p` |
-| `negativePrompt` | string | - | Elements to exclude |
-| `seed` | number | - | RNG seed for reproducible results |
-| `enhancePrompt` | boolean | - | Let model improve your prompt |
-| `generateAudio` | boolean | true | Generate synchronized audio |
-| `background` | boolean | false | Return immediately with operation ID |
+| Parameter | Default | Values |
+|-----------|---------|--------|
+| `prompt` | required | What you want to see and hear |
+| `duration` | 8 | Whole seconds, 3 to 15; 3 to 10 for a transition |
+| `resolution` | `720p` | `360p`, `720p`, `1080p`, `4k` |
+| `aspectRatio` | `16:9` | `16:9`, `9:16` |
+| `background` | false | Return at once with an operation ID |
+| `model` | `gemini-omni-1.2-flash` | Only this one |
 
-### veo_generate_from_image
+The others:
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `imagePath` | string | required | Path to source image (PNG/JPEG/WebP) |
-| `prompt` | string | required | Description of desired motion |
-| `model` | string | veo-3.1-generate-preview | Model to use |
-| `duration` | string | 8 | `4`, `6`, or `8` seconds |
-| `background` | boolean | false | Return immediately |
+| Tool | Parameter | Meaning |
+|------|-----------|---------|
+| `veo_generate_video` | `negativePrompt` | Things to leave out. Omni has no such setting, so the server adds them to the prompt |
+| `veo_generate_from_image` | `imagePath` | PNG, JPEG or WebP |
+| `veo_generate_transition` | `firstFrame`, `lastFrame` | PNG, JPEG or WebP |
+| `veo_extend_video` | `videoPath`, `prompt`, `duration`, `background` | `duration` is the seconds to add: 3 to 10, default 8 |
+| `veo_edit_video` | `prompt`, `videoPath`, `background` | Without `videoPath`: the last video made. Up to 15 seconds long |
+| `veo_check_operation_status` | `operationId` | From the answer that started the generation |
+| `veo_cleanup` | `videoId` or `all` | The ID is in the history |
 
-### veo_generate_transition
+## Good to know
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `firstFrame` | string | required | Path to starting image |
-| `lastFrame` | string | required | Path to ending image |
-| `prompt` | string | required | Transition description |
-| `model` | string | veo-3.1-generate-preview | Model to use |
-| `duration` | string | 8 | `4`, `6`, or `8` seconds |
-| `background` | boolean | false | Return immediately |
+- Omni likes to cut between shots. For one shot, write "a single continuous shot, no
+  scene cuts".
+- Describe the sound you want, or write "no dialogue" or "no music".
+- For an edit, keep the sentence short and add "Keep everything else the same."
+- Extending, editing, history and cleanup only know the videos of the current session.
+- If a video is not ready after 10 minutes, or its download fails, the answer names the
+  operation ID. Give it to `veo_check_operation_status` in the same session.
+- A generation that fails is not tried again, because each try can cost money.
 
-## Example Usage
+## Changes from the Veo version
 
-### Basic Text-to-Video
+- An old Veo model name gives an error that names the model to use.
+- `seed`, `enhancePrompt` and `generateAudio` are gone. Google's Omni guide does not
+  offer them for video. Sound is always made; say in the prompt what you want to hear.
+- An extension adds 3 to 10 seconds, up to 30 in all. Veo added 7 seconds up to 20 times.
 
-```
-"Generate a video of a sunset over mountains with birds flying"
-```
+## Development
 
-### Image Animation
-
-```
-"Animate this image of a waterfall to show flowing water"
+```bash
+npm test
 ```
 
-With path:
-```
-veo_generate_from_image({
-  imagePath: "/path/to/waterfall.jpg",
-  prompt: "Water cascades down the rocks, mist rises, birds fly past"
-})
-```
+This builds the server and runs it against a fake Gemini API on your own machine. It
+needs no key and costs nothing.
 
-### Frame Transition
-
-```
-"Create a transition from day to night in this cityscape"
-```
-
-With paths:
-```
-veo_generate_transition({
-  firstFrame: "/path/to/city_day.jpg",
-  lastFrame: "/path/to/city_night.jpg",
-  prompt: "Time-lapse of city transitioning from day to night, lights turn on"
-})
-```
-
-### Background Generation
-
-For long-running generations, use background mode:
-
-```
-veo_generate_video({
-  prompt: "Epic battle scene with dragons",
-  background: true
-})
-// Returns: operation ID
-
-// Check later:
-veo_check_operation_status({ operationId: "..." })
-```
-
-## Output
-
-Videos save to: `~/Documents/veo_generated/`
-
-Format: MP4, 24 FPS, up to 1080p
-
-## Supported Models
-
-| Model | Speed | Quality | Audio |
-|-------|-------|---------|-------|
-| `veo-3.1-generate-preview` | Standard | Highest | Native |
-| `veo-3.1-fast-generate-preview` | Fast | Good | Native |
-| `veo-3.0-generate-001` | Standard | High | Native |
-| `veo-3.0-fast-generate-001` | Fast | Good | Native |
-| `veo-2.0-generate-001` | Standard | High | Native |
-
-## Video Specifications
-
-- **Duration:** 4, 6, or 8 seconds
-- **Resolution:** 720p or 1080p (model-dependent)
-- **Aspect Ratio:** 16:9 (landscape), 9:16 (portrait)
-- **Frame Rate:** 24 FPS
-- **Format:** MP4 with synchronized audio
-
-## Companion Skill
-
-For help crafting effective video prompts, use the **veo3-prompter** skill from the [AISkills collection](https://github.com/leegonzales/AISkills).
-
-The skill provides:
-- **Five-element prompt formula** - Cinematography + Subject + Action + Context + Style & Audio
-- **Audio direction** - Dialogue, SFX, ambient noise, music cues
-- **Timestamp prompting** - Multi-shot choreography in single generations
-- **Camera vocabulary** - Complete cinematography term glossary
-- **20+ example prompts** - Categorized across genres
-
-**Workflow:**
-1. Use `veo3-prompter` skill to craft professional prompts
-2. Use `veo-mcp` server to generate the actual videos
-
-## Technical Notes
-
-### Generation Time
-
-Videos typically take 30-90 seconds to generate. For impatient users, use `background: true` and poll with `veo_check_operation_status`.
-
-### Video Extension Limits
-
-- Each extension adds ~7 seconds
-- Maximum 20 extensions per video (~148 seconds total)
-- Only works with videos generated by Veo in the current session
-
-### Disk Space
-
-Video files range from 5-50MB. Use `veo_cleanup` to delete old videos:
-
-```
-// Delete specific video
-veo_cleanup({ videoId: "video-id" })
-
-// Delete all session videos
-veo_cleanup({ all: true })
-```
+`SPEC.md`, `SDK_FINDINGS.md` and `TEST_PLAN.md` describe the Veo version and are kept as
+history.
 
 ## License
 
 MIT
-
----
-
-Part of [MCPServers](https://github.com/leegonzales/MCPServers) | Companion to [veo3-prompter skill](https://github.com/leegonzales/AISkills)

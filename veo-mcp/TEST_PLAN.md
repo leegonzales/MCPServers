@@ -1,5 +1,7 @@
 # Veo MCP E2E Test Plan
 
+> History: this describes the Veo version (1.x). Google has shut the Veo models down; see README.md for the current server.
+
 **Type:** E2E (Real API calls - costs credits)
 **Framework:** Node.js test runner or Vitest
 **Estimated run time:** 30-60 minutes (videos take 30-90s each)
