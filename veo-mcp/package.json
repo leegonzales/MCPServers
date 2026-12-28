@@ -1,7 +1,7 @@
 {
   "name": "veo-mcp",
-  "version": "1.0.0",
-  "description": "MCP server for AI video generation using Google Veo 3.1",
+  "version": "2.0.0",
+  "description": "MCP server for AI video generation using Google Gemini Omni Flash",
   "main": "dist/index.js",
   "bin": {
     "veo-mcp": "dist/index.js"
@@ -12,11 +12,9 @@
     "start": "node dist/index.js",
     "dev": "tsc --watch",
     "prepublishOnly": "npm run build",
-    "test": "node --test tests/e2e/*.test.js",
-    "test:e2e": "node --test --test-timeout=600000 tests/e2e/",
-    "test:single": "node --test --test-name-pattern"
+    "test": "npm run build && node --test tests/*.test.js"
   },
-  "keywords": ["mcp", "model-context-protocol", "veo", "gemini", "video-generation", "ai", "claude"],
+  "keywords": ["mcp", "model-context-protocol", "omni", "veo", "gemini", "video-generation", "ai", "claude"],
   "author": "Lee Gonzales",
   "license": "MIT",
   "repository": {
@@ -25,16 +23,16 @@
     "directory": "veo-mcp"
   },
   "dependencies": {
-    "@google/genai": "^1.0.0",
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "zod": "^3.25.0"
+    "@google/genai": "^3.12.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "files": ["dist", "README.md"]
 }

@@ -1,5 +1,7 @@
 # Google GenAI SDK - Video Generation API Research Findings
 
+> History: this describes the Veo version (1.x). Google has shut the Veo models down; see README.md for the current server.
+
 **Research Date:** 2025-12-13
 **SDK Package:** @google/genai ^1.0.0
 **Purpose:** Verify method signatures for Veo video generation MCP implementation

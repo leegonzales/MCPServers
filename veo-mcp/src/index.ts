@@ -2,8 +2,9 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { GoogleGenAI } from "@google/genai";
-import type { GenerateVideosOperation } from "@google/genai";
+import type { Interactions } from "@google/genai";
 import { z } from "zod";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -11,1058 +12,591 @@ import * as os from "node:os";
 import { randomUUID } from "node:crypto";
 
 // =============================================================================
-// TYPES
-// =============================================================================
-
-interface GeneratedVideo {
-    id: string;
-    prompt: string;
-    path: string;
-    timestamp: Date;
-    model: string;
-    duration: number;
-    resolution: string;
-    aspectRatio: string;
-    operationId: string;
-    extensionCount: number;
-}
-
-interface PendingOperation {
-    operationId: string;
-    operation: GenerateVideosOperation;
-    prompt: string;
-    startTime: Date;
-    model: string;
-}
-
-// =============================================================================
 // CONFIGURATION
 // =============================================================================
 
+const MODEL = "gemini-omni-1.2-flash";
 const OUTPUT_DIR = path.join(os.homedir(), "Documents", "veo_generated");
-const MAX_POLL_ATTEMPTS = 60; // ~10 minutes max
-const POLL_INTERVAL_MS = 10000; // 10 seconds
-const MAX_EXTENSIONS = 20;
+const POLL_INTERVAL_MS = 5_000;
+const MAX_WAIT_MS = 10 * 60_000;
+// The same variable that the Google SDK reads
+const API_HOST = process.env.GOOGLE_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com";
 
-// Model IDs - use string type to avoid zod type recursion issues
-const DEFAULT_MODEL = "veo-3.1-generate-preview";
-const VALID_MODELS = new Set([
-    "veo-3.1-generate-preview",
-    "veo-3.1-fast-generate-preview",
-    "veo-3.0-generate-001",
-    "veo-3.0-fast-generate-001",
-    "veo-2.0-generate-001",
-]);
+// Limits from https://ai.google.dev/gemini-api/docs/omni
+const MIN_SECONDS = 3;
+const MAX_SECONDS = 15; // one clip, and the longest clip that can be edited
+const MAX_TRANSITION_SECONDS = 10;
+const MAX_EXTENSION_SECONDS = 10;
+const MAX_TOTAL_SECONDS = 30;
 
-function validateModel(model: string): string {
-    if (!VALID_MODELS.has(model)) {
-        throw new Error(`Invalid model: ${model}. Valid models: ${Array.from(VALID_MODELS).join(", ")}`);
-    }
-    return model;
-}
+const RESOLUTIONS = ["360p", "720p", "1080p", "4k"] as const;
+type Resolution = (typeof RESOLUTIONS)[number];
+
+// US dollars for each second of video, from Google's price list
+const PRICE_PER_SECOND: Record<Resolution, number> = {
+    "360p": 0.023,
+    "720p": 0.07,
+    "1080p": 0.104,
+    "4k": 0.209,
+};
+
+const IMAGE_TYPES: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+};
 
 // =============================================================================
 // SESSION STATE
 // =============================================================================
 
+/** One generation. `operationId` is the interaction ID at Google. */
+interface Job {
+    operationId: string;
+    prompt: string;
+    seconds: number; // length of the finished clip
+    billedSeconds: number; // the part that this generation makes
+    resolution: Resolution;
+    aspectRatio: string;
+    started: number;
+}
+
+interface GeneratedVideo extends Job {
+    id: string;
+    path: string;
+    timestamp: Date;
+}
+
 const videoHistory: GeneratedVideo[] = [];
-const pendingOperations: Map<string, PendingOperation> = new Map();
-let lastGeneratedVideo: GeneratedVideo | null = null;
+const pendingJobs = new Map<string, Job>();
 
 // =============================================================================
-// UTILITY FUNCTIONS
+// HELPERS
 // =============================================================================
 
-function ensureOutputDir(): void {
-    if (!fs.existsSync(OUTPUT_DIR)) {
-        fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-    }
+function apiKeys(): string[] {
+    return [process.env.GOOGLE_API_KEY, process.env.GEMINI_API_KEY]
+        .map((key) => key?.trim() ?? "")
+        .filter(Boolean);
 }
 
-function generateFilename(): string {
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const id = randomUUID().substring(0, 8);
-    return `video-${timestamp}-${id}.mp4`;
-}
-
-function getGeminiClient(): GoogleGenAI {
-    const apiKey = process.env.GEMINI_API_KEY;
+function getClient(): GoogleGenAI {
+    const [apiKey] = apiKeys();
     if (!apiKey) {
         throw new Error(
-            "GEMINI_API_KEY environment variable is required. Get one at https://aistudio.google.com/"
+            "Set GOOGLE_API_KEY or GEMINI_API_KEY. Get a key at https://aistudio.google.com/"
         );
     }
     return new GoogleGenAI({ apiKey });
 }
 
-function getMimeType(filePath: string): string {
-    const ext = path.extname(filePath).toLowerCase();
-    const mimeTypes: Record<string, string> = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-    };
-    return mimeTypes[ext] || "image/png";
+/** Google's own reason for a refused call, which the SDK can leave out of its message. */
+function googleReason(error: Error & { body?: string; status?: number }): string | undefined {
+    const reason = (error.body || error.message).match(/"message":\s*("(?:[^"\\]|\\.)*")/)?.[1];
+    return reason && `Google answered HTTP ${error.status}: ${JSON.parse(reason)}`;
 }
 
-function readImageAsBase64(imagePath: string): string {
-    const absolutePath = path.resolve(imagePath);
-    if (!fs.existsSync(absolutePath)) {
-        throw new Error(`Image file not found: ${absolutePath}`);
-    }
-    const buffer = fs.readFileSync(absolutePath);
-    return buffer.toString("base64");
+/** The text of an error, with the API key taken out wherever it stands. */
+function errorText(error: unknown): string {
+    const message = error instanceof Error ? googleReason(error) || error.message : String(error);
+    return apiKeys().reduce((text, key) => text.replaceAll(key, "[API key]"), message);
 }
 
-function validateImagePath(imagePath: string): void {
-    const absolutePath = path.resolve(imagePath);
-    if (!fs.existsSync(absolutePath)) {
-        throw new Error(`Image file not found: ${absolutePath}`);
-    }
-    const ext = path.extname(absolutePath).toLowerCase();
-    const supportedFormats = [".png", ".jpg", ".jpeg", ".webp"];
-    if (!supportedFormats.includes(ext)) {
-        throw new Error(
-            `Unsupported image format: ${ext}. Supported: ${supportedFormats.join(", ")}`
-        );
-    }
+function answer(text: string): CallToolResult {
+    return { content: [{ type: "text", text }] };
 }
 
-// =============================================================================
-// VIDEO DOWNLOAD & SAVE
-// =============================================================================
-
-async function downloadAndSaveVideo(
-    videoUri: string,
-    filename: string
-): Promise<string> {
-    ensureOutputDir();
-    const filePath = path.join(OUTPUT_DIR, filename);
-
+/** Runs a tool. Every error leaves through here, so none can carry the key. */
+async function respond(work: () => Promise<string> | string): Promise<CallToolResult> {
     try {
-        const downloadUrl = new URL(videoUri);
-        const apiKey = process.env.GEMINI_API_KEY;
-
-        // Use header auth to avoid exposing API key in URL/logs
-        console.error(`Downloading video from ${downloadUrl.hostname}...`);
-        const response = await fetch(downloadUrl.toString(), {
-            headers: apiKey ? { "x-goog-api-key": apiKey } : {},
-        });
-
-        if (!response.ok) {
-            throw new Error(`Failed to download video: ${response.status} ${response.statusText}`);
-        }
-
-        const buffer = Buffer.from(await response.arrayBuffer());
-        fs.writeFileSync(filePath, buffer);
-        return filePath;
-    } catch (err) {
-        const error = err as NodeJS.ErrnoException;
-        if (error.code === "EACCES") {
-            throw new Error(`Permission denied writing to ${OUTPUT_DIR}`);
-        }
-        if (error.code === "ENOSPC") {
-            throw new Error("Disk full - cannot save video");
-        }
-        throw err;
+        return answer(await work());
+    } catch (error) {
+        return { ...answer(`Error: ${errorText(error)}`), isError: true };
     }
 }
 
-// =============================================================================
-// POLLING INFRASTRUCTURE
-// =============================================================================
+function checkModel(model: string): void {
+    if (model === MODEL) return;
+    const reason = model.startsWith("veo-")
+        ? `Google has shut down the Veo models in the Gemini API, so "${model}" no longer works.`
+        : `This server does not support the model "${model}".`;
+    throw new Error(`${reason} Use "${MODEL}", or leave the model out.`);
+}
 
-async function pollOperation(
-    ai: GoogleGenAI,
-    operation: GenerateVideosOperation,
-    onProgress?: (attempt: number, maxAttempts: number) => void
-): Promise<GenerateVideosOperation> {
-    let attempts = 0;
-    let currentOp = operation;
-
-    while (!currentOp.done && attempts < MAX_POLL_ATTEMPTS) {
-        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-        attempts++;
-
-        if (onProgress) {
-            onProgress(attempts, MAX_POLL_ATTEMPTS);
-        }
-        console.error(
-            `Video generation: polling attempt ${attempts}/${MAX_POLL_ATTEMPTS} (${attempts * 10}s elapsed)`
+function readImage(imagePath: string): Interactions.ImageContent {
+    const file = path.resolve(imagePath);
+    const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()];
+    if (!mimeType) {
+        throw new Error(
+            `Unsupported image format: ${file}. Supported: ${Object.keys(IMAGE_TYPES).join(", ")}`
         );
+    }
+    if (!fs.existsSync(file)) {
+        throw new Error(`Image file not found: ${file}`);
+    }
+    return { type: "image", data: fs.readFileSync(file).toString("base64"), mime_type: mimeType };
+}
 
-        currentOp = await ai.operations.getVideosOperation({
-            operation: currentOp,
+function findVideo(videoPath: string): GeneratedVideo {
+    const file = path.resolve(videoPath);
+    const video = videoHistory.find((v) => v.path === file);
+    if (!video) {
+        throw new Error(`Only videos made in this session can be continued. Not one of them: ${file}`);
+    }
+    return video;
+}
+
+function describe(job: Job): string {
+    const price = (job.billedSeconds * PRICE_PER_SECOND[job.resolution]).toFixed(2);
+    const part = job.billedSeconds < job.seconds ? ` for the ${job.billedSeconds} new seconds` : "";
+    return [
+        `Length: ${job.seconds} s`,
+        `Resolution: ${job.resolution} (${job.aspectRatio})`,
+        `Estimated price: $${price}${part}`,
+        `Model: ${MODEL}`,
+        `Prompt: ${job.prompt}`,
+    ].join("\n");
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// =============================================================================
+// GENERATION
+// =============================================================================
+
+type JobRequest = Omit<Job, "operationId" | "started" | "prompt"> & {
+    input: Interactions.CreateModelInteractionParamsNonStreaming["input"];
+    label: string;
+    previous?: string;
+    /** Left out for an edit, which keeps the length and shape of its source. */
+    format?: { duration: string; aspect_ratio?: "16:9" | "9:16" };
+};
+
+/** Starts a generation, and waits for the clip unless `background` is set. */
+async function generate(request: JobRequest, background: boolean): Promise<string> {
+    const { input, label, previous, format, ...rest } = request;
+    const ai = getClient();
+    let interaction: Interactions.Interaction = await ai.interactions
+        .create(
+            {
+                model: MODEL,
+                input,
+                background: true,
+                previous_interaction_id: previous,
+                response_format: {
+                    type: "video",
+                    delivery: "uri", // needed above 4 MB
+                    resolution: request.resolution,
+                    ...format,
+                },
+            },
+            // The SDK repeats a failed call by default, and each one can be billed.
+            { retries: { strategy: "none" } }
+        )
+        .catch((error) => {
+            if (isRefusal(error)) throw error;
+            throw new Error(
+                `${errorText(error)}\nGoogle did not clearly refuse this, so a generation may have started and may cost money. Check your usage at https://aistudio.google.com/ before you try again.`
+            );
         });
 
-        // Check for explicit failure
-        if (currentOp.error) {
+    const job: Job = { ...rest, prompt: label, operationId: interaction.id, started: Date.now() };
+    pendingJobs.set(job.operationId, job);
+
+    if (background) {
+        return `Generation started.\n\nOperation ID: ${job.operationId}\n${describe(job)}\n\nUse veo_check_operation_status to get the video.`;
+    }
+
+    while (isRunning(interaction)) {
+        if (Date.now() - job.started > MAX_WAIT_MS) {
             throw new Error(
-                `Video generation failed: ${JSON.stringify(currentOp.error)}`
+                `The video is not ready after ${MAX_WAIT_MS / 60_000} minutes. ${stillRunning(job)}`
             );
         }
+        await sleep(POLL_INTERVAL_MS);
+        interaction = await poll(ai, job);
     }
-
-    if (!currentOp.done) {
-        throw new Error("Video generation timed out after 10 minutes");
-    }
-
-    return currentOp;
+    return describeSaved(await finish(ai, job, interaction));
 }
 
-// =============================================================================
-// STATE MANAGEMENT
-// =============================================================================
+/** A 4xx answer means that nothing was started; 408 (timeout) does not. */
+function isRefusal(error: { status?: number }): boolean {
+    const status = error.status ?? 0;
+    return status >= 400 && status < 500 && status !== 408;
+}
 
-function addCompletedVideo(video: GeneratedVideo): void {
+function stillRunning(job: Job): string {
+    return `The generation may still finish and cost money, so do not start it again. Use veo_check_operation_status with operation ID ${job.operationId}.`;
+}
+
+async function poll(ai: GoogleGenAI, job: Job): Promise<Interactions.Interaction> {
+    try {
+        return await ai.interactions.get(job.operationId);
+    } catch (error) {
+        throw new Error(`Could not check the generation: ${errorText(error)}\n${stillRunning(job)}`);
+    }
+}
+
+function isRunning(interaction: Interactions.Interaction): boolean {
+    return interaction.status === "in_progress" || interaction.status === "queued";
+}
+
+const FINAL_STATUSES = ["completed", "failed", "cancelled", "incomplete", "budget_exceeded"];
+
+/** Saves the clip of an interaction that has stopped running. */
+async function finish(
+    ai: GoogleGenAI,
+    job: Job,
+    interaction: Interactions.Interaction
+): Promise<GeneratedVideo> {
+    if (!FINAL_STATUSES.includes(interaction.status)) {
+        throw new Error(`Google reports the status "${interaction.status}". ${stillRunning(job)}`);
+    }
+    const clip = interaction.output_video;
+    if (interaction.status !== "completed" || !(clip?.data || clip?.uri)) {
+        pendingJobs.delete(job.operationId);
+        const reasons = interaction.errors?.map((e) => e.message).join("; ") || interaction.output_text;
+        throw new Error(
+            `Google returned no video (status: ${interaction.status}). ${reasons || "It gave no reason; its content filter may have blocked the prompt or the video."}`
+        );
+    }
+
+    const id = `video-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
+    const file = path.join(OUTPUT_DIR, `${id}.mp4`);
+    try {
+        fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+        const bytes = clip.data ? Buffer.from(clip.data, "base64") : await download(ai, clip.uri!);
+        if (bytes.toString("latin1", 4, 8) !== "ftyp") {
+            throw new Error(`what Google sent is not an MP4 video (${bytes.length} bytes)`);
+        }
+        fs.writeFileSync(file, bytes);
+    } catch (error) {
+        try {
+            fs.rmSync(file, { force: true });
+        } catch {
+            // The error below matters more: it names the operation.
+        }
+        throw new Error(
+            `The video was made but could not be saved: ${errorText(error)}\nTo try again, use veo_check_operation_status with operation ID ${job.operationId}.`
+        );
+    }
+
+    const video: GeneratedVideo = { ...job, id, path: file, timestamp: new Date() };
+    pendingJobs.delete(job.operationId);
     videoHistory.push(video);
-    lastGeneratedVideo = video;
+    return video;
 }
 
-function addPendingOperation(op: PendingOperation): void {
-    pendingOperations.set(op.operationId, op);
+/**
+ * Downloads by file name, not by the address in the answer, so that the key goes
+ * in a header and only to the API host. Uses fetch because ai.files.download
+ * ends the process when the connection breaks (@google/genai 3.12).
+ */
+async function download(ai: GoogleGenAI, uri: string): Promise<Buffer> {
+    const name = uri.match(/files\/[\w-]+/)?.[0];
+    if (!name) throw new Error("the answer holds no file name");
+    const deadline = Date.now() + MAX_WAIT_MS;
+    for (;;) {
+        const { state } = await ai.files.get({ name });
+        if (state === "ACTIVE") break;
+        if (state === "FAILED") throw new Error("Google could not process the file");
+        if (Date.now() > deadline) throw new Error("the file did not become ready in time");
+        await sleep(POLL_INTERVAL_MS);
+    }
+    // fetch would take the key along to another host, so redirects are followed here.
+    const api = new URL(API_HOST);
+    let url = new URL(`/v1beta/${name}:download?alt=media`, api);
+    for (let hop = 0; hop < 5; hop++) {
+        const headers: Record<string, string> =
+            url.origin === api.origin ? { "x-goog-api-key": apiKeys()[0] } : {};
+        const response = await fetch(url, { headers, redirect: "manual" });
+        const location = response.headers.get("location");
+        if (response.status >= 300 && response.status < 400 && location) {
+            url = new URL(location, url);
+            continue;
+        }
+        if (!response.ok) throw new Error(`download failed with HTTP ${response.status}`);
+        return Buffer.from(await response.arrayBuffer());
+    }
+    throw new Error("the download was redirected too often");
 }
 
-function removePendingOperation(operationId: string): void {
-    pendingOperations.delete(operationId);
-}
-
-function getVideoById(id: string): GeneratedVideo | undefined {
-    return videoHistory.find((v) => v.id === id);
-}
-
-function getVideoByPath(videoPath: string): GeneratedVideo | undefined {
-    const absolutePath = path.resolve(videoPath);
-    return videoHistory.find((v) => v.path === absolutePath);
+function describeSaved(video: GeneratedVideo): string {
+    return `Video ready.\n\nSaved to: ${video.path}\n${describe(video)}`;
 }
 
 // =============================================================================
 // MCP SERVER
 // =============================================================================
 
-const server = new McpServer({
-    name: "veo-mcp",
-    version: "1.0.0",
-});
+const server = new McpServer({ name: "veo-mcp", version: "2.0.0" });
 
-// -----------------------------------------------------------------------------
-// Tool: veo_generate_video (Text-to-Video)
-// -----------------------------------------------------------------------------
+const seconds = (max: number) => z.coerce.number().int().min(MIN_SECONDS).max(max);
 
-// @ts-expect-error TS2589: Known type recursion issue with MCP SDK + zod
-server.tool(
+const background = z
+    .boolean()
+    .default(false)
+    .describe("Return at once with an operation ID instead of waiting for the video");
+
+const common = {
+    model: z.string().default(MODEL).describe(`Only ${MODEL}; the Veo models are shut down`),
+    aspectRatio: z
+        .enum(["16:9", "9:16"])
+        .default("16:9")
+        .describe("16:9 (landscape) or 9:16 (portrait)"),
+    resolution: z
+        .enum(RESOLUTIONS)
+        .default("720p")
+        .describe("Dollars per second: 360p 0.023, 720p 0.07, 1080p 0.104, 4k 0.209"),
+    background,
+};
+
+server.registerTool(
     "veo_generate_video",
-    "Generate a video from a text prompt using Google Veo. Audio is generated natively - include dialogue in quotes, sound effects, and ambient descriptions in your prompt for rich audio.",
     {
-        prompt: z.string().describe("Detailed video description"),
-        model: z
-            .string()
-            .default(DEFAULT_MODEL)
-            .describe("Veo model: veo-3.1-generate-preview, veo-3.1-fast-generate-preview, veo-3.0-generate-001, veo-3.0-fast-generate-001, veo-2.0-generate-001"),
-        aspectRatio: z
-            .string()
-            .default("16:9")
-            .describe("Video aspect ratio: 16:9 (landscape) or 9:16 (portrait)"),
-        duration: z
-            .string()
-            .default("8")
-            .describe("Video duration in seconds: 4, 6, or 8"),
-        resolution: z
-            .string()
-            .default("720p")
-            .describe("Video resolution: 720p or 1080p"),
-        negativePrompt: z
-            .string()
-            .optional()
-            .describe("Elements to exclude from the video"),
-        seed: z
-            .number()
-            .optional()
-            .describe("RNG seed for reproducible results (same seed + prompt = same video)"),
-        enhancePrompt: z
-            .boolean()
-            .optional()
-            .describe("Let the model enhance/rewrite your prompt for better results"),
-        background: z
-            .boolean()
-            .default(false)
-            .describe("Return immediately with operation ID instead of waiting"),
+        description:
+            "Generate a video with sound from a text prompt, using Google Gemini Omni Flash. Describe scene, camera, light and sound; put dialogue in quotes. For one shot without cuts, say so in the prompt.",
+        inputSchema: {
+            prompt: z.string().describe("Detailed video description"),
+            duration: seconds(MAX_SECONDS).default(8).describe("Length in whole seconds, 3 to 15"),
+            negativePrompt: z.string().optional().describe("Things to leave out; added to the prompt"),
+            ...common,
+        },
     },
-    async ({ prompt, model, aspectRatio, duration, resolution, negativePrompt, seed, enhancePrompt, background }) => {
-        try {
-            const ai = getGeminiClient();
-            const validModel = validateModel(model);
-
-            // Start video generation
-            console.error(`Starting video generation: "${prompt.substring(0, 50)}..."`);
-            const operation = await ai.models.generateVideos({
-                model: validModel,
-                source: {
-                    prompt,
-                },
-                config: {
-                    aspectRatio,
-                    durationSeconds: parseInt(duration),
-                    resolution,
-                    numberOfVideos: 1,
-                    negativePrompt: negativePrompt || undefined,
-                    seed: seed || undefined,
-                    enhancePrompt: enhancePrompt ?? undefined,
-                    // Audio is generated natively based on prompt content
-                    // Include dialogue in quotes, sound effects, and ambient descriptions
-                },
-            });
-
-            const operationId = operation.name || randomUUID();
-
-            // Background mode: return immediately
-            if (background) {
-                addPendingOperation({
-                    operationId,
-                    operation,
-                    prompt,
-                    startTime: new Date(),
-                    model,
-                });
-
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Video generation started in background.\n\nOperation ID: ${operationId}\n\nUse veo_check_operation_status to check progress.`,
-                        },
-                    ],
-                };
-            }
-
-            // Blocking mode: poll until complete
-            const completedOp = await pollOperation(ai, operation);
-
-            // Extract video URI
-            const videoUri =
-                completedOp.response?.generatedVideos?.[0]?.video?.uri;
-            if (!videoUri) {
-                // Check for RAI filtering
-                if (
-                    completedOp.response?.raiMediaFilteredCount &&
-                    completedOp.response.raiMediaFilteredCount > 0
-                ) {
-                    return {
-                        content: [
-                            {
-                                type: "text" as const,
-                                text: `Video was filtered by content policy.\n\nReasons: ${completedOp.response.raiMediaFilteredReasons?.join(", ") || "Unknown"}\n\nTry rephrasing your prompt.`,
-                            },
-                        ],
-                    };
-                }
-                throw new Error("No video URI in response");
-            }
-
-            // Download and save
-            const filename = generateFilename();
-            const savedPath = await downloadAndSaveVideo(videoUri, filename);
-
-            // Track in history
-            const videoRecord: GeneratedVideo = {
-                id: path.basename(filename, ".mp4"),
-                prompt,
-                path: savedPath,
-                timestamp: new Date(),
-                model,
-                duration: parseInt(duration),
-                resolution,
-                aspectRatio,
-                operationId,
-                extensionCount: 0,
-            };
-            addCompletedVideo(videoRecord);
-
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Video generated successfully!\n\nSaved to: ${savedPath}\n\nModel: ${model}\nDuration: ${duration}s\nAspect Ratio: ${aspectRatio}\nPrompt: ${prompt}`,
-                    },
-                ],
-            };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Error generating video: ${message}`,
-                    },
-                ],
-                isError: true,
-            };
-        }
-    }
-);
-
-// -----------------------------------------------------------------------------
-// Tool: veo_generate_from_image (Image-to-Video)
-// -----------------------------------------------------------------------------
-
-server.tool(
-    "veo_generate_from_image",
-    "Animate a still image with motion",
-    {
-        imagePath: z.string().describe("Path to source image"),
-        prompt: z.string().describe("Description of desired motion"),
-        model: z
-            .string()
-            .default(DEFAULT_MODEL)
-            .describe("Veo model to use"),
-        duration: z
-            .string()
-            .default("8")
-            .describe("Video duration in seconds: 4, 6, or 8"),
-        background: z.boolean().default(false).describe("Return immediately"),
-    },
-    async ({ imagePath, prompt, model, duration, background }) => {
-        try {
-            // Validate image
-            validateImagePath(imagePath);
-
-            const ai = getGeminiClient();
-            const validModel = validateModel(model);
-            const imageBase64 = readImageAsBase64(imagePath);
-            const mimeType = getMimeType(imagePath);
-
-            console.error(`Starting image-to-video: "${prompt.substring(0, 50)}..."`);
-            const operation = await ai.models.generateVideos({
-                model: validModel,
-                source: {
-                    prompt,
-                    image: {
-                        imageBytes: imageBase64,
-                        mimeType,
-                    },
-                },
-                config: {
-                    durationSeconds: parseInt(duration),
-                    numberOfVideos: 1,
-                },
-            });
-
-            const operationId = operation.name || randomUUID();
-
-            if (background) {
-                addPendingOperation({
-                    operationId,
-                    operation,
-                    prompt: `Image-to-video: ${prompt}`,
-                    startTime: new Date(),
-                    model,
-                });
-
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Image-to-video generation started.\n\nOperation ID: ${operationId}\nSource: ${imagePath}`,
-                        },
-                    ],
-                };
-            }
-
-            const completedOp = await pollOperation(ai, operation);
-            const videoUri =
-                completedOp.response?.generatedVideos?.[0]?.video?.uri;
-            if (!videoUri) {
-                throw new Error("No video URI in response");
-            }
-
-            const filename = generateFilename();
-            const savedPath = await downloadAndSaveVideo(videoUri, filename);
-
-            const videoRecord: GeneratedVideo = {
-                id: path.basename(filename, ".mp4"),
-                prompt: `Image-to-video: ${prompt}`,
-                path: savedPath,
-                timestamp: new Date(),
-                model,
-                duration: parseInt(duration),
-                resolution: "720p",
-                aspectRatio: "16:9",
-                operationId,
-                extensionCount: 0,
-            };
-            addCompletedVideo(videoRecord);
-
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Video created from image!\n\nSource: ${imagePath}\nSaved to: ${savedPath}\n\nPrompt: ${prompt}`,
-                    },
-                ],
-            };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Error: ${message}`,
-                    },
-                ],
-                isError: true,
-            };
-        }
-    }
-);
-
-// -----------------------------------------------------------------------------
-// Tool: veo_generate_transition (Frame Interpolation)
-// -----------------------------------------------------------------------------
-
-server.tool(
-    "veo_generate_transition",
-    "Generate video transitioning between two frames",
-    {
-        firstFrame: z.string().describe("Path to starting image"),
-        lastFrame: z.string().describe("Path to ending image"),
-        prompt: z.string().describe("Transition description"),
-        model: z
-            .string()
-            .default(DEFAULT_MODEL)
-            .describe("Veo model (3.1 recommended for transitions)"),
-        duration: z
-            .string()
-            .default("8")
-            .describe("Video duration: 4, 6, or 8"),
-        background: z.boolean().default(false).describe("Return immediately"),
-    },
-    async ({ firstFrame, lastFrame, prompt, model, duration, background }) => {
-        try {
-            // Validate both images
-            validateImagePath(firstFrame);
-            validateImagePath(lastFrame);
-
-            const ai = getGeminiClient();
-            const validModel = validateModel(model);
-            const firstFrameBase64 = readImageAsBase64(firstFrame);
-            const lastFrameBase64 = readImageAsBase64(lastFrame);
-            const firstMimeType = getMimeType(firstFrame);
-            const lastMimeType = getMimeType(lastFrame);
-
-            console.error(`Starting transition: "${prompt.substring(0, 50)}..."`);
-            // For transitions: source.image is first frame, config.lastFrame is last frame
-            const operation = await ai.models.generateVideos({
-                model: validModel,
-                source: {
-                    prompt,
-                    image: {
-                        imageBytes: firstFrameBase64,
-                        mimeType: firstMimeType,
-                    },
-                },
-                config: {
-                    durationSeconds: parseInt(duration),
-                    numberOfVideos: 1,
-                    lastFrame: {
-                        imageBytes: lastFrameBase64,
-                        mimeType: lastMimeType,
-                    },
-                },
-            });
-
-            const operationId = operation.name || randomUUID();
-
-            if (background) {
-                addPendingOperation({
-                    operationId,
-                    operation,
-                    prompt: `Transition: ${prompt}`,
-                    startTime: new Date(),
-                    model,
-                });
-
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Transition generation started.\n\nOperation ID: ${operationId}\nFirst frame: ${firstFrame}\nLast frame: ${lastFrame}`,
-                        },
-                    ],
-                };
-            }
-
-            const completedOp = await pollOperation(ai, operation);
-            const videoUri =
-                completedOp.response?.generatedVideos?.[0]?.video?.uri;
-            if (!videoUri) {
-                throw new Error("No video URI in response");
-            }
-
-            const filename = generateFilename();
-            const savedPath = await downloadAndSaveVideo(videoUri, filename);
-
-            const videoRecord: GeneratedVideo = {
-                id: path.basename(filename, ".mp4"),
-                prompt: `Transition: ${prompt}`,
-                path: savedPath,
-                timestamp: new Date(),
-                model,
-                duration: parseInt(duration),
-                resolution: "720p",
-                aspectRatio: "16:9",
-                operationId,
-                extensionCount: 0,
-            };
-            addCompletedVideo(videoRecord);
-
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Transition video created!\n\nFirst frame: ${firstFrame}\nLast frame: ${lastFrame}\nSaved to: ${savedPath}\n\nPrompt: ${prompt}`,
-                    },
-                ],
-            };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Error: ${message}`,
-                    },
-                ],
-                isError: true,
-            };
-        }
-    }
-);
-
-// -----------------------------------------------------------------------------
-// Tool: veo_extend_video
-// -----------------------------------------------------------------------------
-
-server.tool(
-    "veo_extend_video",
-    "Extend a previously generated Veo video by 7 seconds",
-    {
-        videoPath: z.string().describe("Path to Veo-generated video"),
-        prompt: z.string().describe("Continuation description"),
-        background: z.boolean().default(false).describe("Return immediately"),
-    },
-    async ({ videoPath, prompt, background }) => {
-        try {
-            // Find video in history
-            const video = getVideoByPath(videoPath);
-            if (!video) {
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Cannot extend this video. Only Veo-generated videos from this session can be extended.\n\nPath: ${videoPath}`,
-                        },
-                    ],
-                    isError: true,
-                };
-            }
-
-            if (video.extensionCount >= MAX_EXTENSIONS) {
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Maximum extensions reached (${MAX_EXTENSIONS}). Video is ~${8 + MAX_EXTENSIONS * 7} seconds long.`,
-                        },
-                    ],
-                    isError: true,
-                };
-            }
-
-            const ai = getGeminiClient();
-
-            // Read video as base64 for extension
-            const videoBuffer = fs.readFileSync(video.path);
-            const videoBase64 = videoBuffer.toString("base64");
-
-            console.error(`Extending video: "${prompt.substring(0, 50)}..."`);
-            const operation = await ai.models.generateVideos({
-                model: video.model,
-                source: {
-                    prompt,
-                    video: {
-                        videoBytes: videoBase64,
-                        mimeType: "video/mp4",
-                    },
-                },
-                config: {
-                    numberOfVideos: 1,
-                },
-            });
-
-            const operationId = operation.name || randomUUID();
-
-            if (background) {
-                addPendingOperation({
-                    operationId,
-                    operation,
-                    prompt: `Extension: ${prompt}`,
-                    startTime: new Date(),
-                    model: video.model,
-                });
-
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Video extension started.\n\nOperation ID: ${operationId}\nSource: ${videoPath}\nCurrent extensions: ${video.extensionCount}`,
-                        },
-                    ],
-                };
-            }
-
-            const completedOp = await pollOperation(ai, operation);
-            const videoUri =
-                completedOp.response?.generatedVideos?.[0]?.video?.uri;
-            if (!videoUri) {
-                throw new Error("No video URI in response");
-            }
-
-            const filename = generateFilename();
-            const savedPath = await downloadAndSaveVideo(videoUri, filename);
-
-            // Update extension count on original
-            video.extensionCount++;
-
-            const videoRecord: GeneratedVideo = {
-                id: path.basename(filename, ".mp4"),
-                prompt: `Extension of ${video.id}: ${prompt}`,
-                path: savedPath,
-                timestamp: new Date(),
-                model: video.model,
-                duration: video.duration + 7,
-                resolution: video.resolution,
-                aspectRatio: video.aspectRatio,
-                operationId,
-                extensionCount: video.extensionCount,
-            };
-            addCompletedVideo(videoRecord);
-
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Video extended!\n\nOriginal: ${videoPath}\nExtended: ${savedPath}\nExtension #${video.extensionCount} of ${MAX_EXTENSIONS}\n\nPrompt: ${prompt}`,
-                    },
-                ],
-            };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Error extending video: ${message}`,
-                    },
-                ],
-                isError: true,
-            };
-        }
-    }
-);
-
-// -----------------------------------------------------------------------------
-// Tool: veo_get_video_history
-// -----------------------------------------------------------------------------
-
-server.tool(
-    "veo_get_video_history",
-    "List all videos generated in this session",
-    {},
-    async () => {
-        if (videoHistory.length === 0) {
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: "No videos have been generated in this session yet.",
-                    },
-                ],
-            };
-        }
-
-        const historyText = videoHistory
-            .slice()
-            .reverse()
-            .map((video, index) => {
-                const exists = fs.existsSync(video.path);
-                return `[${index}] ${video.id}${!exists ? " (FILE DELETED)" : ""}\n    Prompt: ${video.prompt.substring(0, 60)}...\n    Path: ${video.path}\n    Model: ${video.model}\n    Duration: ${video.duration}s | Aspect: ${video.aspectRatio}\n    Extensions: ${video.extensionCount}/${MAX_EXTENSIONS}\n    Time: ${video.timestamp.toISOString()}`;
-            })
-            .join("\n\n");
-
-        return {
-            content: [
+    ({ prompt, duration, negativePrompt, model, aspectRatio, resolution, background }) =>
+        respond(() => {
+            checkModel(model);
+            return generate(
                 {
-                    type: "text" as const,
-                    text: `Video History (${videoHistory.length} videos, newest first):\n\n${historyText}`,
+                    input: negativePrompt ? `${prompt}\n\nDo not include: ${negativePrompt}` : prompt,
+                    label: prompt,
+                    seconds: duration,
+                    billedSeconds: duration,
+                    resolution,
+                    aspectRatio,
+                    format: { duration: `${duration}s`, aspect_ratio: aspectRatio },
                 },
-            ],
-        };
-    }
+                background
+            );
+        })
 );
 
-// -----------------------------------------------------------------------------
-// Tool: veo_check_operation_status
-// -----------------------------------------------------------------------------
+server.registerTool(
+    "veo_generate_from_image",
+    {
+        description: "Animate a still image, with sound",
+        inputSchema: {
+            imagePath: z.string().describe("Path to the image (PNG, JPEG or WebP)"),
+            prompt: z.string().describe("The motion, camera and sound you want"),
+            duration: seconds(MAX_SECONDS).default(8).describe("Length in whole seconds, 3 to 15"),
+            ...common,
+        },
+    },
+    ({ imagePath, prompt, duration, model, aspectRatio, resolution, background }) =>
+        respond(() => {
+            checkModel(model);
+            return generate(
+                {
+                    input: [
+                        readImage(imagePath),
+                        { type: "text", text: `Animate this image, using it as the first frame. ${prompt}` },
+                    ],
+                    label: `From image: ${prompt}`,
+                    seconds: duration,
+                    billedSeconds: duration,
+                    resolution,
+                    aspectRatio,
+                    format: { duration: `${duration}s`, aspect_ratio: aspectRatio },
+                },
+                background
+            );
+        })
+);
 
-server.tool(
+server.registerTool(
+    "veo_generate_transition",
+    {
+        description: "Generate a video that moves from a first frame to a last frame",
+        inputSchema: {
+            firstFrame: z.string().describe("Path to the first image"),
+            lastFrame: z.string().describe("Path to the last image"),
+            prompt: z.string().describe("How the first image turns into the last"),
+            duration: seconds(MAX_TRANSITION_SECONDS)
+                .default(8)
+                .describe("Length in whole seconds, 3 to 10"),
+            ...common,
+        },
+    },
+    ({ firstFrame, lastFrame, prompt, duration, model, aspectRatio, resolution, background }) =>
+        respond(() => {
+            checkModel(model);
+            return generate(
+                {
+                    input: [
+                        readImage(firstFrame),
+                        readImage(lastFrame),
+                        {
+                            type: "text",
+                            text: `Start on the first image and end on the second image. ${prompt}`,
+                        },
+                    ],
+                    label: `Transition: ${prompt}`,
+                    seconds: duration,
+                    billedSeconds: duration,
+                    resolution,
+                    aspectRatio,
+                    format: { duration: `${duration}s`, aspect_ratio: aspectRatio },
+                },
+                background
+            );
+        })
+);
+
+server.registerTool(
+    "veo_extend_video",
+    {
+        description:
+            "Continue a video made in this session by 3 to 10 seconds, up to 30 seconds in all. Saves a new file.",
+        inputSchema: {
+            videoPath: z.string().describe("Path to a video made in this session"),
+            prompt: z.string().describe("What happens next"),
+            duration: seconds(MAX_EXTENSION_SECONDS)
+                .default(8)
+                .describe("Seconds to add, 3 to 10"),
+            background,
+        },
+    },
+    ({ videoPath, prompt, duration, background }) =>
+        respond(() => {
+            const video = findVideo(videoPath);
+            const total = video.seconds + duration;
+            if (total > MAX_TOTAL_SECONDS) {
+                throw new Error(
+                    `A video can be ${MAX_TOTAL_SECONDS} s long in all. This one is ${video.seconds} s, so ${duration} s more is too much.`
+                );
+            }
+            return generate(
+                {
+                    input: `Extend this video. ${prompt}`,
+                    label: `Extension: ${prompt}`,
+                    previous: video.operationId,
+                    seconds: total,
+                    billedSeconds: duration,
+                    resolution: video.resolution,
+                    aspectRatio: video.aspectRatio,
+                    format: { duration: `${duration}s` },
+                },
+                background
+            );
+        })
+);
+
+server.registerTool(
+    "veo_edit_video",
+    {
+        description:
+            'Change a video made in this session with one sentence, for example "Make it snow. Keep everything else the same." Saves a new file. The video can be up to 15 seconds long.',
+        inputSchema: {
+            prompt: z.string().describe("The change you want"),
+            videoPath: z.string().optional().describe("Path to the video; default: the last one made"),
+            background,
+        },
+    },
+    ({ prompt, videoPath, background }) =>
+        respond(() => {
+            const video = videoPath ? findVideo(videoPath) : videoHistory.at(-1);
+            if (!video) throw new Error("No video has been made in this session yet.");
+            if (video.seconds > MAX_SECONDS) {
+                throw new Error(`Only videos up to ${MAX_SECONDS} s can be edited. This one is ${video.seconds} s.`);
+            }
+            return generate(
+                {
+                    input: prompt,
+                    label: `Edit: ${prompt}`,
+                    previous: video.operationId,
+                    seconds: video.seconds,
+                    billedSeconds: video.seconds,
+                    resolution: video.resolution,
+                    aspectRatio: video.aspectRatio,
+                },
+                background
+            );
+        })
+);
+
+server.registerTool(
+    "veo_get_video_history",
+    { description: "List the videos made in this session, newest first" },
+    () =>
+        respond(() => {
+            if (videoHistory.length === 0) return "No videos have been made in this session yet.";
+            return videoHistory
+                .slice()
+                .reverse()
+                .map((video) => {
+                    const gone = fs.existsSync(video.path) ? "" : " (FILE DELETED)";
+                    return `Video ID: ${video.id}${gone}\nSaved to: ${video.path}\n${describe(video)}\nTime: ${video.timestamp.toISOString()}`;
+                })
+                .join("\n\n");
+        })
+);
+
+server.registerTool(
     "veo_check_operation_status",
-    "Check status of a running video generation",
     {
-        operationId: z.string().describe("Operation ID from pending generation"),
+        description: "Check a generation started in the background, and save the video when it is ready",
+        inputSchema: { operationId: z.string().describe("Operation ID from the start of the generation") },
     },
-    async ({ operationId }) => {
-        try {
-            // Check if already completed
-            const completed = videoHistory.find(
-                (v) => v.operationId === operationId
-            );
-            if (completed) {
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Operation completed!\n\nStatus: completed\nPath: ${completed.path}\nPrompt: ${completed.prompt}`,
-                        },
-                    ],
-                };
+    ({ operationId }) =>
+        respond(async () => {
+            const done = videoHistory.find((v) => v.operationId === operationId);
+            if (done && !fs.existsSync(done.path)) {
+                throw new Error(`The video was made, but its file is gone: ${done.path}`);
             }
+            if (done) return describeSaved(done);
 
-            // Check pending operations
-            const pending = pendingOperations.get(operationId);
-            if (!pending) {
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Unknown operation ID: ${operationId}\n\nThis operation may have already completed or was started in a different session.`,
-                        },
-                    ],
-                    isError: true,
-                };
+            const job = pendingJobs.get(operationId);
+            if (!job) {
+                throw new Error(
+                    `Unknown operation ID: ${operationId}. It failed, its video was deleted, or it belongs to another session.`
+                );
             }
-
-            const ai = getGeminiClient();
-            const currentOp = await ai.operations.getVideosOperation({
-                operation: pending.operation,
-            });
-
-            const elapsed = Math.round(
-                (Date.now() - pending.startTime.getTime()) / 1000
-            );
-
-            if (currentOp.done) {
-                removePendingOperation(operationId);
-
-                if (currentOp.error) {
-                    return {
-                        content: [
-                            {
-                                type: "text" as const,
-                                text: `Operation failed!\n\nError: ${JSON.stringify(currentOp.error)}\nElapsed: ${elapsed}s`,
-                            },
-                        ],
-                        isError: true,
-                    };
-                }
-
-                // Check for RAI filtering (content policy)
-                if (
-                    currentOp.response?.raiMediaFilteredCount &&
-                    currentOp.response.raiMediaFilteredCount > 0
-                ) {
-                    return {
-                        content: [
-                            {
-                                type: "text" as const,
-                                text: `Operation completed but video was filtered by content policy.\n\nReasons: ${currentOp.response.raiMediaFilteredReasons?.join(", ") || "Safety Policy"}\nElapsed: ${elapsed}s\n\nTry rephrasing your prompt.`,
-                            },
-                        ],
-                        isError: true,
-                    };
-                }
-
-                const videoUri =
-                    currentOp.response?.generatedVideos?.[0]?.video?.uri;
-                if (videoUri) {
-                    const filename = generateFilename();
-                    const savedPath = await downloadAndSaveVideo(
-                        videoUri,
-                        filename
-                    );
-
-                    const videoRecord: GeneratedVideo = {
-                        id: path.basename(filename, ".mp4"),
-                        prompt: pending.prompt,
-                        path: savedPath,
-                        timestamp: new Date(),
-                        model: pending.model,
-                        duration: 8,
-                        resolution: "720p",
-                        aspectRatio: "16:9",
-                        operationId,
-                        extensionCount: 0,
-                    };
-                    addCompletedVideo(videoRecord);
-
-                    return {
-                        content: [
-                            {
-                                type: "text" as const,
-                                text: `Operation completed!\n\nStatus: completed\nPath: ${savedPath}\nPrompt: ${pending.prompt}\nElapsed: ${elapsed}s`,
-                            },
-                        ],
-                    };
-                }
-
-                // Fallback: operation done but no video output
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: `Operation completed with no video output.\n\nElapsed: ${elapsed}s\nPrompt: ${pending.prompt}`,
-                        },
-                    ],
-                    isError: true,
-                };
+            const ai = getClient();
+            const interaction = await poll(ai, job);
+            if (isRunning(interaction)) {
+                const elapsed = Math.round((Date.now() - job.started) / 1000);
+                return `Generation in progress after ${elapsed} s.\n\nOperation ID: ${operationId}\n${describe(job)}`;
             }
-
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Operation in progress...\n\nStatus: pending\nElapsed: ${elapsed}s\nPrompt: ${pending.prompt}\nModel: ${pending.model}`,
-                    },
-                ],
-            };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Error checking status: ${message}`,
-                    },
-                ],
-                isError: true,
-            };
-        }
-    }
+            return describeSaved(await finish(ai, job, interaction));
+        })
 );
 
-// -----------------------------------------------------------------------------
-// Tool: veo_cleanup
-// -----------------------------------------------------------------------------
-
-server.tool(
+server.registerTool(
     "veo_cleanup",
-    "Delete generated videos to free disk space",
     {
-        videoId: z
-            .string()
-            .optional()
-            .describe("Specific video ID to delete"),
-        all: z
-            .boolean()
-            .default(false)
-            .describe("Delete all session videos"),
+        description: "Delete videos made in this session to free disk space",
+        inputSchema: {
+            videoId: z.string().optional().describe("ID of one video to delete"),
+            all: z.boolean().default(false).describe("Delete all videos of this session"),
+        },
     },
-    async ({ videoId, all }) => {
-        try {
-            const deleted: string[] = [];
-            let bytesRecovered = 0;
-            const errors: string[] = [];
-
-            if (all) {
-                // Delete all videos
-                for (const video of videoHistory) {
-                    try {
-                        if (fs.existsSync(video.path)) {
-                            const stats = fs.statSync(video.path);
-                            bytesRecovered += stats.size;
-                            fs.unlinkSync(video.path);
-                            deleted.push(video.id);
-                        }
-                    } catch (err) {
-                        errors.push(`${video.id}: ${(err as Error).message}`);
-                    }
-                }
-                videoHistory.length = 0;
-                lastGeneratedVideo = null;
-            } else if (videoId) {
-                // Delete specific video
-                const video = getVideoById(videoId);
-                if (!video) {
-                    return {
-                        content: [
-                            {
-                                type: "text" as const,
-                                text: `Video not found: ${videoId}`,
-                            },
-                        ],
-                        isError: true,
-                    };
-                }
-
-                if (fs.existsSync(video.path)) {
-                    const stats = fs.statSync(video.path);
-                    bytesRecovered += stats.size;
-                    fs.unlinkSync(video.path);
-                    deleted.push(video.id);
-                }
-
-                // Remove from history
-                const index = videoHistory.findIndex((v) => v.id === videoId);
-                if (index !== -1) {
-                    videoHistory.splice(index, 1);
-                }
-                if (lastGeneratedVideo?.id === videoId) {
-                    lastGeneratedVideo = videoHistory[videoHistory.length - 1] || null;
-                }
-            } else {
-                return {
-                    content: [
-                        {
-                            type: "text" as const,
-                            text: "Specify either 'videoId' to delete a specific video, or 'all: true' to delete all videos.",
-                        },
-                    ],
-                };
+    ({ videoId, all }) =>
+        respond(() => {
+            if (!all && !videoId) {
+                throw new Error("Give videoId to delete one video, or all: true to delete all of them.");
             }
+            const targets = videoHistory.filter((v) => all || v.id === videoId);
+            if (videoId && targets.length === 0) throw new Error(`Video not found: ${videoId}`);
 
-            const mbRecovered = (bytesRecovered / (1024 * 1024)).toFixed(2);
-
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Cleanup complete!\n\nDeleted: ${deleted.length} video(s)\nSpace recovered: ${mbRecovered} MB${errors.length > 0 ? `\n\nErrors:\n${errors.join("\n")}` : ""}`,
-                    },
-                ],
-            };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            return {
-                content: [
-                    {
-                        type: "text" as const,
-                        text: `Error during cleanup: ${message}`,
-                    },
-                ],
-                isError: true,
-            };
-        }
-    }
+            let bytes = 0;
+            for (const video of targets) {
+                bytes += fs.statSync(video.path, { throwIfNoEntry: false })?.size ?? 0;
+                fs.rmSync(video.path, { force: true });
+                videoHistory.splice(videoHistory.indexOf(video), 1);
+            }
+            return `Deleted: ${targets.length} video(s)\nSpace freed: ${(bytes / 1024 ** 2).toFixed(2)} MB`;
+        })
 );
 
 // =============================================================================
@@ -1070,12 +604,11 @@ server.tool(
 // =============================================================================
 
 async function main(): Promise<void> {
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
+    await server.connect(new StdioServerTransport());
     console.error("Veo MCP server running on stdio");
 }
 
 main().catch((error) => {
-    console.error("Fatal error:", error);
+    console.error("Fatal error:", errorText(error));
     process.exit(1);
 });

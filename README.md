@@ -11,7 +11,7 @@ Run one script and get 8 MCP servers wired into Claude Code:
 | # | Server | What It Does | Install |
 |---|--------|--------------|---------|
 | 1 | **nanobanana-mcp** | AI image gen/edit via Google Gemini | Build from source (this repo) |
-| 2 | **veo-mcp** | AI video gen via Google Veo 3.1 | Build from source (this repo) |
+| 2 | **veo-mcp** | AI video gen via Google Gemini Omni Flash | Build from source (this repo) |
 | 3 | **brave-search** | Web, news, image, video, local search | npx one-liner |
 | 4 | **chrome-devtools** | Control Chrome: navigate, click, screenshot, network | npx one-liner |
 | 5 | **playwright** | Browser automation: test pages, fill forms, screenshots | npx one-liner |
@@ -71,12 +71,12 @@ cd nanobanana-mcp && npm install && npm run build
 
 ### veo-mcp
 
-AI video generation with Google Veo 3.1.
+AI video generation with Google Gemini Omni Flash (replaces the Veo models, which Google shut down).
 
-**Tools:** `veo_generate_video`, `veo_generate_from_image`, `veo_generate_transition`, `veo_extend_video`, `veo_check_operation_status`, `veo_cleanup`, `veo_get_video_history`
+**Tools:** `veo_generate_video`, `veo_generate_from_image`, `veo_generate_transition`, `veo_extend_video`, `veo_edit_video`, `veo_check_operation_status`, `veo_cleanup`, `veo_get_video_history`
 
 ```bash
-cd veo-mcp && npm install && npm run build
+cd veo-mcp && npm ci --no-workspaces && npm run build
 ```
 
 ## External Servers (installed by script)

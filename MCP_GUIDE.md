@@ -43,16 +43,17 @@ AI image generation and editing via Google Gemini. Generates images from text pr
 |---|---|
 | **Source** | This repo — `veo-mcp/` |
 | **Author** | Lee Gonzales |
-| **Requires** | `GOOGLE_API_KEY`, Node >= 18 |
+| **Requires** | `GOOGLE_API_KEY`, Node >= 22 |
 | **Type** | Local (stdio) |
 
-AI video generation via Google Veo 3.1. Text-to-video, image-to-video, video transitions, and video extension.
+AI video generation via Google Gemini Omni Flash, which replaces the Veo models that Google shut down. Text-to-video, image-to-video, video transitions, extension and editing.
 
 **Tools:**
 - `veo_generate_video` — text-to-video generation
 - `veo_generate_from_image` — image + prompt to video
 - `veo_generate_transition` — create transition between two images
-- `veo_extend_video` — extend an existing video clip
+- `veo_extend_video` — extend a clip made in the session
+- `veo_edit_video` — change a clip made in the session with one sentence
 - `veo_check_operation_status` — poll async generation jobs
 - `veo_cleanup` — remove generated video files
 - `veo_get_video_history` — list all generated videos
