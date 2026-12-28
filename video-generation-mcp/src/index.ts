@@ -90,13 +90,23 @@ function getClient(): GoogleGenAI {
             "Set GOOGLE_API_KEY or GEMINI_API_KEY. Get a key at https://aistudio.google.com/"
         );
     }
-    return new GoogleGenAI({ apiKey });
+    // The SDK would follow a redirect with the key. Here a redirect is an error.
+    const noRedirect: typeof fetch = (input, init) =>
+        fetch(input, { ...init, redirect: "manual" });
+    return new GoogleGenAI({ apiKey, httpOptions: { fetch: noRedirect } });
 }
 
 /** Google's own reason for a refused call, which the SDK can leave out of its message. */
 function googleReason(error: Error & { body?: string; status?: number }): string | undefined {
     const reason = (error.body || error.message).match(/"message":\s*("(?:[^"\\]|\\.)*")/)?.[1];
-    return reason && `Google answered HTTP ${error.status}: ${JSON.parse(reason)}`;
+    if (!reason) return undefined;
+    let text = reason;
+    try {
+        text = JSON.parse(reason);
+    } catch {
+        // Broken JSON: the raw text still says more than a parse error.
+    }
+    return `Google answered HTTP ${error.status}: ${text}`;
 }
 
 /** The text of an error, with the API key taken out wherever it stands. */
@@ -552,18 +562,24 @@ server.registerTool(
 
 server.registerTool(
     "video_history",
-    { description: "List the videos made in this session, newest first" },
+    { description: "List the videos of this session, newest first, and generations that are not saved yet" },
     () =>
         respond(() => {
-            if (videoHistory.length === 0) return "No videos have been made in this session yet.";
-            return videoHistory
+            const unsaved = [...pendingJobs.values()].map(
+                (job) =>
+                    `Not saved yet. Do not start it again; use video_status.\nOperation ID: ${job.operationId}\n${describe(job)}`
+            );
+            const saved = videoHistory
                 .slice()
                 .reverse()
                 .map((video) => {
                     const gone = fs.existsSync(video.path) ? "" : " (FILE DELETED)";
                     return `Video ID: ${video.id}${gone}\nSaved to: ${video.path}\n${describe(video)}\nTime: ${video.timestamp.toISOString()}`;
-                })
-                .join("\n\n");
+                });
+            return (
+                [...unsaved, ...saved].join("\n\n") ||
+                "No videos have been made in this session yet."
+            );
         })
 );
 

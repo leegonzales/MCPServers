@@ -119,6 +119,78 @@ describe("background, status, history and cleanup", () => {
         assert.match(text, /Unknown operation/);
     });
 
+    it("lists a running generation, so that a caller who stopped waiting finds it", async () => {
+        rig.fake.create = () => ({ json: interaction("v1_run", "in_progress") });
+        rig.fake.get = (id) => ({ json: interaction(id, "in_progress") });
+        const caller = new AbortController();
+        const waiting = rig.client.callTool(
+            { name: "video_generate", arguments: { prompt: "a kite" } },
+            undefined,
+            { signal: caller.signal }
+        );
+        waiting.catch(() => {});
+        const end = Date.now() + 4000;
+        let text = "";
+        while (!text.includes("v1_run") && Date.now() < end) {
+            text = (await rig.call("video_history")).text;
+        }
+        caller.abort();
+        await assert.rejects(waiting);
+        text = (await rig.call("video_history")).text;
+        assert.match(text, /not saved yet/i);
+        assert.match(text, /Operation ID: v1_run/);
+        assert.match(text, /Prompt: a kite/);
+        assert.doesNotMatch(text, /No videos/);
+
+        rig.fake.get = (id) => ({ json: interaction(id, "completed", inlineClip) });
+        await rig.call("video_status", { operationId: "v1_run" });
+        assert.doesNotMatch((await rig.call("video_history")).text, /not saved yet/i);
+    });
+
+    it("keeps the warning and the operation when Google's error is broken JSON", async () => {
+        const broken = { status: 500, bytes: Buffer.from('{"error": {"message": "bad \\q"}}') };
+        rig.fake.create = () => broken;
+        const refused = await rig.call("video_generate", { prompt: "a kite" });
+        assert.ok(refused.isError);
+        assert.match(refused.text, /may have started and may cost money/);
+
+        rig.fake.create = () => ({ json: interaction("v1_j", "in_progress") });
+        rig.fake.get = () => broken;
+        await rig.call("video_generate", { prompt: "a kite", background: true });
+        const { text, isError } = await rig.call("video_status", { operationId: "v1_j" });
+        assert.ok(isError);
+        assert.match(text, /operation ID v1_j/);
+    });
+
+    it("sends nothing to the target of a redirect on create or status", async () => {
+        const seen = [];
+        const other = http.createServer((req, res) => {
+            seen.push(req.url);
+            res.end("{}");
+        });
+        await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve));
+        try {
+            const location = `http://127.0.0.1:${other.address().port}/elsewhere`;
+            for (const status of [302, 307]) {
+                rig.fake.create = () => ({ status, location });
+                const { text, isError } = await rig.call("video_generate", { prompt: "a kite" });
+                assert.ok(isError);
+                assert.match(text, /may have started and may cost money/);
+
+                rig.fake.create = () => ({ json: interaction("v1_r", "in_progress") });
+                rig.fake.get = () => ({ status, location });
+                await rig.call("video_generate", { prompt: "a kite", background: true });
+                const checked = await rig.call("video_status", { operationId: "v1_r" });
+                assert.ok(checked.isError);
+                assert.match(checked.text, /operation ID v1_r/);
+            }
+            assert.deepEqual(seen, []);
+        } finally {
+            other.closeAllConnections();
+            await new Promise((resolve) => other.close(resolve));
+        }
+    });
+
     it("lists the clips and deletes them", async () => {
         assert.match((await rig.call("video_history")).text, /No videos/);
         const first = savedPath((await rig.call("video_generate", { prompt: "a kite" })).text);

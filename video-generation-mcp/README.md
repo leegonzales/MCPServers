@@ -17,7 +17,7 @@ This server was called `veo-mcp`. Google shut down the Veo models in the Gemini 
 | `video_extend` | Continue a video by 3 to 10 seconds, 30 seconds in all |
 | `video_edit` | Change a video with one sentence |
 | `video_status` | Check a background generation and save its video |
-| `video_history` | List the videos of this session |
+| `video_history` | List the videos of this session, and generations not saved yet |
 | `video_cleanup` | Delete videos of this session |
 
 Each finished answer names the file, the length, the resolution and the estimated
@@ -97,6 +97,8 @@ The others:
 - If a video is not ready after 10 minutes, or its download fails, the answer names the
   operation ID. Give it to `video_status` in the same session.
 - A generation that fails is not tried again, because each try can cost money.
+- If your client stops waiting, the generation goes on. `video_history` shows its
+  operation ID. To avoid this for long videos, use `background`.
 
 ## Moving from veo-mcp
 
