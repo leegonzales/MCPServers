@@ -74,6 +74,36 @@ describe("background, status, history and cleanup", () => {
         assert.ok(!(await rig.call("veo_check_operation_status", { operationId: "v1_p" })).isError);
     });
 
+    it("keeps a job whose status it does not know, and drops one that has ended", async () => {
+        const check = () => rig.call("veo_check_operation_status", { operationId: "v1_s" });
+        rig.fake.create = () => ({ json: interaction("v1_s", "in_progress") });
+        await rig.call("veo_generate_video", { prompt: "a kite", background: true });
+        for (const status of ["requires_action", "some_new_status"]) {
+            rig.fake.get = (id) => ({ json: interaction(id, status) });
+            const { text, isError } = await check();
+            assert.ok(isError);
+            assert.ok(text.includes(status), text);
+            assert.match(text, /may still finish and cost money/);
+            assert.match(text, /operation ID v1_s/);
+        }
+        rig.fake.get = (id) => ({ json: interaction(id, "cancelled") });
+        assert.match((await check()).text, /cancelled/);
+        assert.match((await check()).text, /Unknown operation/);
+    });
+
+    it("names the operation when the output folder cannot be used", async () => {
+        fs.mkdirSync(path.dirname(rig.outputDir), { recursive: true });
+        fs.writeFileSync(rig.outputDir, "a file where the folder should be");
+        const failed = await rig.call("veo_generate_video", { prompt: "a kite" });
+        assert.ok(failed.isError);
+        assert.match(failed.text, /could not be saved/);
+        assert.match(failed.text, /operation ID v1_1/);
+
+        fs.rmSync(rig.outputDir);
+        const { text, isError } = await rig.call("veo_check_operation_status", { operationId: "v1_1" });
+        assert.ok(!isError, text);
+    });
+
     it("says that the file is gone when it was deleted after the generation", async () => {
         const file = savedPath((await rig.call("veo_generate_video", { prompt: "a kite" })).text);
         fs.rmSync(file);

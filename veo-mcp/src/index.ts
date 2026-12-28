@@ -242,12 +242,17 @@ function isRunning(interaction: Interactions.Interaction): boolean {
     return interaction.status === "in_progress" || interaction.status === "queued";
 }
 
+const FINAL_STATUSES = ["completed", "failed", "cancelled", "incomplete", "budget_exceeded"];
+
 /** Saves the clip of an interaction that has stopped running. */
 async function finish(
     ai: GoogleGenAI,
     job: Job,
     interaction: Interactions.Interaction
 ): Promise<GeneratedVideo> {
+    if (!FINAL_STATUSES.includes(interaction.status)) {
+        throw new Error(`Google reports the status "${interaction.status}". ${stillRunning(job)}`);
+    }
     const clip = interaction.output_video;
     if (interaction.status !== "completed" || !(clip?.data || clip?.uri)) {
         pendingJobs.delete(job.operationId);
@@ -267,7 +272,11 @@ async function finish(
         }
         fs.writeFileSync(file, bytes);
     } catch (error) {
-        fs.rmSync(file, { force: true });
+        try {
+            fs.rmSync(file, { force: true });
+        } catch {
+            // The error below matters more: it names the operation.
+        }
         throw new Error(
             `The video was made but could not be saved: ${errorText(error)}\nTo try again, use veo_check_operation_status with operation ID ${job.operationId}.`
         );
