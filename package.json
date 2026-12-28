@@ -6,7 +6,7 @@
   "workspaces": [
     "google-workspace-mcp",
     "nanobanana-mcp",
-    "veo-mcp"
+    "video-generation-mcp"
   ],
   "scripts": {
     "build": "npm run build --workspaces",

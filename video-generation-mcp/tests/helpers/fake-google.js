@@ -24,7 +24,7 @@ export function interaction(id, status, video, extra = {}) {
         id,
         status,
         object: "interaction",
-        model: "gemini-omni-1.2-flash",
+        model: "the-model",
         steps: video ? [{ type: "model_output", content }] : [],
         ...extra,
     };
@@ -90,7 +90,7 @@ export async function startRig(env = { GOOGLE_API_KEY: TEST_KEY }) {
     });
     await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
 
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "veo-mcp-test-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "video-generation-mcp-test-"));
     const transport = new StdioClientTransport({
         command: process.execPath,
         args: [SERVER],
@@ -116,6 +116,12 @@ export async function startRig(env = { GOOGLE_API_KEY: TEST_KEY }) {
         async call(name, args = {}) {
             const result = await client.callTool({ name, arguments: args });
             return { text: result.content[0].text, isError: Boolean(result.isError) };
+        },
+        /** The model that the server offers to its callers. */
+        async model() {
+            const { tools } = await client.listTools();
+            const tool = tools.find((t) => t.name === "video_generate");
+            return tool.inputSchema.properties.model.default;
         },
         image(name) {
             const file = path.join(home, name);

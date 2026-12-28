@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 // =============================================================================
 
 const MODEL = "gemini-omni-1.2-flash";
+// Named after the Veo version, so that old and new videos stay together
 const OUTPUT_DIR = path.join(os.homedir(), "Documents", "veo_generated");
 const POLL_INTERVAL_MS = 5_000;
 const MAX_WAIT_MS = 10 * 60_000;
@@ -205,7 +206,7 @@ async function generate(request: JobRequest, background: boolean): Promise<strin
     pendingJobs.set(job.operationId, job);
 
     if (background) {
-        return `Generation started.\n\nOperation ID: ${job.operationId}\n${describe(job)}\n\nUse veo_check_operation_status to get the video.`;
+        return `Generation started.\n\nOperation ID: ${job.operationId}\n${describe(job)}\n\nUse video_status to get the video.`;
     }
 
     while (isRunning(interaction)) {
@@ -227,7 +228,7 @@ function isRefusal(error: { status?: number }): boolean {
 }
 
 function stillRunning(job: Job): string {
-    return `The generation may still finish and cost money, so do not start it again. Use veo_check_operation_status with operation ID ${job.operationId}.`;
+    return `The generation may still finish and cost money, so do not start it again. Use video_status with operation ID ${job.operationId}.`;
 }
 
 async function poll(ai: GoogleGenAI, job: Job): Promise<Interactions.Interaction> {
@@ -278,7 +279,7 @@ async function finish(
             // The error below matters more: it names the operation.
         }
         throw new Error(
-            `The video was made but could not be saved: ${errorText(error)}\nTo try again, use veo_check_operation_status with operation ID ${job.operationId}.`
+            `The video was made but could not be saved: ${errorText(error)}\nTo try again, use video_status with operation ID ${job.operationId}.`
         );
     }
 
@@ -330,7 +331,7 @@ function describeSaved(video: GeneratedVideo): string {
 // MCP SERVER
 // =============================================================================
 
-const server = new McpServer({ name: "veo-mcp", version: "2.0.0" });
+const server = new McpServer({ name: "video-generation-mcp", version: "3.0.0" });
 
 const seconds = (max: number) => z.coerce.number().int().min(MIN_SECONDS).max(max);
 
@@ -353,7 +354,7 @@ const common = {
 };
 
 server.registerTool(
-    "veo_generate_video",
+    "video_generate",
     {
         description:
             "Generate a video with sound from a text prompt, using Google Gemini Omni Flash. Describe scene, camera, light and sound; put dialogue in quotes. For one shot without cuts, say so in the prompt.",
@@ -383,7 +384,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_generate_from_image",
+    "video_from_image",
     {
         description: "Animate a still image, with sound",
         inputSchema: {
@@ -415,7 +416,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_generate_transition",
+    "video_transition",
     {
         description: "Generate a video that moves from a first frame to a last frame",
         inputSchema: {
@@ -454,7 +455,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_extend_video",
+    "video_extend",
     {
         description:
             "Continue a video made in this session by 3 to 10 seconds, up to 30 seconds in all. Saves a new file.",
@@ -493,7 +494,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_edit_video",
+    "video_edit",
     {
         description:
             'Change a video made in this session with one sentence, for example "Make it snow. Keep everything else the same." Saves a new file. The video can be up to 15 seconds long.',
@@ -526,7 +527,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_get_video_history",
+    "video_history",
     { description: "List the videos made in this session, newest first" },
     () =>
         respond(() => {
@@ -543,7 +544,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_check_operation_status",
+    "video_status",
     {
         description: "Check a generation started in the background, and save the video when it is ready",
         inputSchema: { operationId: z.string().describe("Operation ID from the start of the generation") },
@@ -573,7 +574,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_cleanup",
+    "video_cleanup",
     {
         description: "Delete videos made in this session to free disk space",
         inputSchema: {
@@ -605,7 +606,7 @@ server.registerTool(
 
 async function main(): Promise<void> {
     await server.connect(new StdioServerTransport());
-    console.error("Veo MCP server running on stdio");
+    console.error("Video generation MCP server running on stdio");
 }
 
 main().catch((error) => {

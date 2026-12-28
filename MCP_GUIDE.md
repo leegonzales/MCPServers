@@ -37,11 +37,11 @@ AI image generation and editing via Google Gemini. Generates images from text pr
 
 ---
 
-## 2. veo-mcp (Video Generation)
+## 2. video-generation-mcp (Video Generation)
 
 | | |
 |---|---|
-| **Source** | This repo — `veo-mcp/` |
+| **Source** | This repo — `video-generation-mcp/` |
 | **Author** | Lee Gonzales |
 | **Requires** | `GOOGLE_API_KEY`, Node >= 22 |
 | **Type** | Local (stdio) |
@@ -49,22 +49,22 @@ AI image generation and editing via Google Gemini. Generates images from text pr
 AI video generation via Google Gemini Omni Flash, which replaces the Veo models that Google shut down. Text-to-video, image-to-video, video transitions, extension and editing.
 
 **Tools:**
-- `veo_generate_video` — text-to-video generation
-- `veo_generate_from_image` — image + prompt to video
-- `veo_generate_transition` — create transition between two images
-- `veo_extend_video` — extend a clip made in the session
-- `veo_edit_video` — change a clip made in the session with one sentence
-- `veo_check_operation_status` — poll async generation jobs
-- `veo_cleanup` — remove generated video files
-- `veo_get_video_history` — list all generated videos
+- `video_generate` — text-to-video generation
+- `video_from_image` — image + prompt to video
+- `video_transition` — create transition between two images
+- `video_extend` — extend a clip made in the session
+- `video_edit` — change a clip made in the session with one sentence
+- `video_status` — poll async generation jobs
+- `video_cleanup` — remove generated video files
+- `video_history` — list all generated videos
 
 **Claude Code config:**
 ```json
 {
-  "veo-mcp": {
+  "video-generation-mcp": {
     "type": "stdio",
     "command": "node",
-    "args": ["<path-to-repo>/veo-mcp/dist/index.js"],
+    "args": ["<path-to-repo>/video-generation-mcp/dist/index.js"],
     "env": {}
   }
 }
@@ -259,7 +259,7 @@ Read channels, send messages, search public/private, create canvases, schedule m
 
 ```bash
 # Required
-GOOGLE_API_KEY=...          # nanobanana-mcp, veo-mcp (Google AI Studio)
+GOOGLE_API_KEY=...          # nanobanana-mcp, video-generation-mcp (Google AI Studio)
 BRAVE_API_KEY=...           # brave-search (Brave Search API)
 GOOGLE_MAPS_API_KEY=...     # maps-grounding-lite (Google Cloud Console)
 

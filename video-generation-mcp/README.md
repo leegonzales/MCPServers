@@ -1,24 +1,24 @@
-# Veo MCP Server
+# Video Generation MCP Server
 
-MCP server that makes videos with sound, using Google Gemini Omni Flash
-(`gemini-omni-1.2-flash`).
+MCP server that makes videos with sound, using Google Gemini Omni Flash.
+The model is set in one place: `MODEL` in `src/index.ts`.
 
-The server and its tools keep the name "veo" so that existing settings work. The Veo
-models themselves are gone: Google shut them down in the Gemini API in 2026 and names
-Omni Flash as the replacement.
+This server was called `veo-mcp`. Google shut down the Veo models in the Gemini API in
+2026 and names Omni Flash as the replacement. See
+[Moving from veo-mcp](#moving-from-veo-mcp).
 
 ## Tools
 
 | Tool | What it does |
 |------|--------------|
-| `veo_generate_video` | Text to video |
-| `veo_generate_from_image` | Animate a still image |
-| `veo_generate_transition` | Video from a first frame to a last frame |
-| `veo_extend_video` | Continue a video by 3 to 10 seconds, 30 seconds in all |
-| `veo_edit_video` | Change a video with one sentence |
-| `veo_check_operation_status` | Check a background generation and save its video |
-| `veo_get_video_history` | List the videos of this session |
-| `veo_cleanup` | Delete videos of this session |
+| `video_generate` | Text to video |
+| `video_from_image` | Animate a still image |
+| `video_transition` | Video from a first frame to a last frame |
+| `video_extend` | Continue a video by 3 to 10 seconds, 30 seconds in all |
+| `video_edit` | Change a video with one sentence |
+| `video_status` | Check a background generation and save its video |
+| `video_history` | List the videos of this session |
+| `video_cleanup` | Delete videos of this session |
 
 Each answer names the file, the length, the resolution and the estimated price. Videos
 are MP4 files in `~/Documents/veo_generated/`.
@@ -45,7 +45,7 @@ You need Node.js 22 or later, and an API key from
 
 ```bash
 git clone https://github.com/leegonzales/MCPServers.git
-cd MCPServers/veo-mcp
+cd MCPServers/video-generation-mcp
 npm ci --no-workspaces
 npm run build
 ```
@@ -56,7 +56,7 @@ installed packages of the other servers in the repository.
 Then add the server to Claude Code:
 
 ```bash
-claude mcp add veo-mcp --env GOOGLE_API_KEY=your-key-here -- node /path/to/MCPServers/veo-mcp/dist/index.js
+claude mcp add video-generation-mcp --env GOOGLE_API_KEY=your-key-here -- node /path/to/MCPServers/video-generation-mcp/dist/index.js
 ```
 
 The server reads `GOOGLE_API_KEY` or `GEMINI_API_KEY`. If both are set, it uses
@@ -64,7 +64,7 @@ The server reads `GOOGLE_API_KEY` or `GEMINI_API_KEY`. If both are set, it uses
 
 ## Parameters
 
-`veo_generate_video`, `veo_generate_from_image` and `veo_generate_transition` share these:
+`video_generate`, `video_from_image` and `video_transition` share these:
 
 | Parameter | Default | Values |
 |-----------|---------|--------|
@@ -73,19 +73,19 @@ The server reads `GOOGLE_API_KEY` or `GEMINI_API_KEY`. If both are set, it uses
 | `resolution` | `720p` | `360p`, `720p`, `1080p`, `4k` |
 | `aspectRatio` | `16:9` | `16:9`, `9:16` |
 | `background` | false | Return at once with an operation ID |
-| `model` | `gemini-omni-1.2-flash` | Only this one |
+| `model` | The Omni Flash model | Only this one |
 
 The others:
 
 | Tool | Parameter | Meaning |
 |------|-----------|---------|
-| `veo_generate_video` | `negativePrompt` | Things to leave out. Omni has no such setting, so the server adds them to the prompt |
-| `veo_generate_from_image` | `imagePath` | PNG, JPEG or WebP |
-| `veo_generate_transition` | `firstFrame`, `lastFrame` | PNG, JPEG or WebP |
-| `veo_extend_video` | `videoPath`, `prompt`, `duration`, `background` | `duration` is the seconds to add: 3 to 10, default 8 |
-| `veo_edit_video` | `prompt`, `videoPath`, `background` | Without `videoPath`: the last video made. Up to 15 seconds long |
-| `veo_check_operation_status` | `operationId` | From the answer that started the generation |
-| `veo_cleanup` | `videoId` or `all` | The ID is in the history |
+| `video_generate` | `negativePrompt` | Things to leave out. Omni has no such setting, so the server adds them to the prompt |
+| `video_from_image` | `imagePath` | PNG, JPEG or WebP |
+| `video_transition` | `firstFrame`, `lastFrame` | PNG, JPEG or WebP |
+| `video_extend` | `videoPath`, `prompt`, `duration`, `background` | `duration` is the seconds to add: 3 to 10, default 8 |
+| `video_edit` | `prompt`, `videoPath`, `background` | Without `videoPath`: the last video made. Up to 15 seconds long |
+| `video_status` | `operationId` | From the answer that started the generation |
+| `video_cleanup` | `videoId` or `all` | The ID is in the history |
 
 ## Good to know
 
@@ -95,10 +95,34 @@ The others:
 - For an edit, keep the sentence short and add "Keep everything else the same."
 - Extending, editing, history and cleanup only know the videos of the current session.
 - If a video is not ready after 10 minutes, or its download fails, the answer names the
-  operation ID. Give it to `veo_check_operation_status` in the same session.
+  operation ID. Give it to `video_status` in the same session.
 - A generation that fails is not tried again, because each try can cost money.
 
-## Changes from the Veo version
+## Moving from veo-mcp
+
+The server and all its tools have new names, and the old names do not work any more.
+Add the new server as shown above, then remove the old one:
+
+```bash
+claude mcp remove veo-mcp --scope user
+```
+
+A permission rule `mcp__veo-mcp__*` becomes `mcp__video-generation-mcp__*`.
+
+| Old tool | New tool |
+|----------|----------|
+| `veo_generate_video` | `video_generate` |
+| `veo_generate_from_image` | `video_from_image` |
+| `veo_generate_transition` | `video_transition` |
+| `veo_extend_video` | `video_extend` |
+| `veo_edit_video` | `video_edit` |
+| `veo_check_operation_status` | `video_status` |
+| `veo_get_video_history` | `video_history` |
+| `veo_cleanup` | `video_cleanup` |
+
+Videos are still saved in `~/Documents/veo_generated/`.
+
+Other changes from the Veo version:
 
 - An old Veo model name gives an error that names the model to use.
 - `seed`, `enhancePrompt` and `generateAudio` are gone. Google's Omni guide does not
