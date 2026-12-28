@@ -1,10 +1,10 @@
 {
-  "name": "veo-mcp",
-  "version": "2.0.0",
+  "name": "video-generation-mcp",
+  "version": "3.0.0",
   "description": "MCP server for AI video generation using Google Gemini Omni Flash",
   "main": "dist/index.js",
   "bin": {
-    "veo-mcp": "dist/index.js"
+    "video-generation-mcp": "dist/index.js"
   },
   "type": "module",
   "scripts": {
@@ -14,13 +14,13 @@
     "prepublishOnly": "npm run build",
     "test": "npm run build && node --test tests/*.test.js"
   },
-  "keywords": ["mcp", "model-context-protocol", "omni", "veo", "gemini", "video-generation", "ai", "claude"],
+  "keywords": ["mcp", "model-context-protocol", "omni", "gemini", "video-generation", "ai", "claude"],
   "author": "Lee Gonzales",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/leegonzales/MCPServers.git",
-    "directory": "veo-mcp"
+    "directory": "video-generation-mcp"
   },
   "dependencies": {
     "@google/genai": "^3.12.0",

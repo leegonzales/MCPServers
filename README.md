@@ -11,7 +11,7 @@ Run one script and get 8 MCP servers wired into Claude Code:
 | # | Server | What It Does | Install |
 |---|--------|--------------|---------|
 | 1 | **nanobanana-mcp** | AI image gen/edit via Google Gemini | Build from source (this repo) |
-| 2 | **veo-mcp** | AI video gen via Google Gemini Omni Flash | Build from source (this repo) |
+| 2 | **video-generation-mcp** | AI video gen via Google Gemini Omni Flash | Build from source (this repo) |
 | 3 | **brave-search** | Web, news, image, video, local search | npx one-liner |
 | 4 | **chrome-devtools** | Control Chrome: navigate, click, screenshot, network | npx one-liner |
 | 5 | **playwright** | Browser automation: test pages, fill forms, screenshots | npx one-liner |
@@ -49,7 +49,7 @@ You need API keys for the servers that call external services:
 
 | Key | Where to Get It | Used By |
 |-----|-----------------|---------|
-| `GOOGLE_API_KEY` | [Google AI Studio](https://aistudio.google.com/) | nanobanana-mcp, veo-mcp |
+| `GOOGLE_API_KEY` | [Google AI Studio](https://aistudio.google.com/) | nanobanana-mcp, video-generation-mcp |
 | `BRAVE_API_KEY` | [Brave Search API](https://brave.com/search/api/) | brave-search |
 | `GOOGLE_MAPS_API_KEY` | [Google Cloud Console](https://console.cloud.google.com/apis/credentials) (Maps Platform) | maps-grounding-lite |
 
@@ -69,14 +69,14 @@ AI image generation and editing with Google Gemini.
 cd nanobanana-mcp && npm install && npm run build
 ```
 
-### veo-mcp
+### video-generation-mcp
 
 AI video generation with Google Gemini Omni Flash (replaces the Veo models, which Google shut down).
 
-**Tools:** `veo_generate_video`, `veo_generate_from_image`, `veo_generate_transition`, `veo_extend_video`, `veo_edit_video`, `veo_check_operation_status`, `veo_cleanup`, `veo_get_video_history`
+**Tools:** `video_generate`, `video_from_image`, `video_transition`, `video_extend`, `video_edit`, `video_status`, `video_cleanup`, `video_history`
 
 ```bash
-cd veo-mcp && npm ci --no-workspaces && npm run build
+cd video-generation-mcp && npm ci --no-workspaces && npm run build
 ```
 
 ## External Servers (installed by script)
@@ -114,7 +114,7 @@ MCPServers/
 │   ├── src/index.ts
 │   ├── package.json
 │   └── README.md
-├── veo-mcp/              # Veo video gen server
+├── video-generation-mcp/ # Omni Flash video gen server
 │   ├── src/index.ts
 │   ├── package.json
 │   └── README.md

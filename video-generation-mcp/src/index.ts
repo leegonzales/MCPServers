@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 // =============================================================================
 
 const MODEL = "gemini-omni-1.2-flash";
+// Named after the Veo version, so that old and new videos stay together
 const OUTPUT_DIR = path.join(os.homedir(), "Documents", "veo_generated");
 const POLL_INTERVAL_MS = 5_000;
 const MAX_WAIT_MS = 10 * 60_000;
@@ -70,6 +71,7 @@ interface GeneratedVideo extends Job {
 
 const videoHistory: GeneratedVideo[] = [];
 const pendingJobs = new Map<string, Job>();
+const deletedOperations = new Set<string>();
 
 // =============================================================================
 // HELPERS
@@ -88,13 +90,23 @@ function getClient(): GoogleGenAI {
             "Set GOOGLE_API_KEY or GEMINI_API_KEY. Get a key at https://aistudio.google.com/"
         );
     }
-    return new GoogleGenAI({ apiKey });
+    // The SDK would follow a redirect with the key. Here a redirect is an error.
+    const noRedirect: typeof fetch = (input, init) =>
+        fetch(input, { ...init, redirect: "manual" });
+    return new GoogleGenAI({ apiKey, httpOptions: { fetch: noRedirect } });
 }
 
 /** Google's own reason for a refused call, which the SDK can leave out of its message. */
 function googleReason(error: Error & { body?: string; status?: number }): string | undefined {
     const reason = (error.body || error.message).match(/"message":\s*("(?:[^"\\]|\\.)*")/)?.[1];
-    return reason && `Google answered HTTP ${error.status}: ${JSON.parse(reason)}`;
+    if (!reason) return undefined;
+    let text = reason;
+    try {
+        text = JSON.parse(reason);
+    } catch {
+        // Broken JSON: the raw text still says more than a parse error.
+    }
+    return `Google answered HTTP ${error.status}: ${text}`;
 }
 
 /** The text of an error, with the API key taken out wherever it stands. */
@@ -205,7 +217,7 @@ async function generate(request: JobRequest, background: boolean): Promise<strin
     pendingJobs.set(job.operationId, job);
 
     if (background) {
-        return `Generation started.\n\nOperation ID: ${job.operationId}\n${describe(job)}\n\nUse veo_check_operation_status to get the video.`;
+        return `Generation started.\n\nOperation ID: ${job.operationId}\n${describe(job)}\n\nUse video_status to get the video.`;
     }
 
     while (isRunning(interaction)) {
@@ -227,7 +239,7 @@ function isRefusal(error: { status?: number }): boolean {
 }
 
 function stillRunning(job: Job): string {
-    return `The generation may still finish and cost money, so do not start it again. Use veo_check_operation_status with operation ID ${job.operationId}.`;
+    return `The generation may still finish and cost money, so do not start it again. Use video_status with operation ID ${job.operationId}.`;
 }
 
 async function poll(ai: GoogleGenAI, job: Job): Promise<Interactions.Interaction> {
@@ -243,6 +255,31 @@ function isRunning(interaction: Interactions.Interaction): boolean {
 }
 
 const FINAL_STATUSES = ["completed", "failed", "cancelled", "incomplete", "budget_exceeded"];
+
+/**
+ * Walks the top-level boxes of an MP4 file. A cut-off file ends inside a box, or
+ * lacks the index (moov) or the picture and sound (mdat).
+ */
+function checkMp4(bytes: Buffer): void {
+    const found = new Set<string>();
+    let at = 0;
+    while (at + 8 <= bytes.length) {
+        const type = bytes.toString("latin1", at + 4, at + 8);
+        if (at === 0 && type !== "ftyp") break;
+        let size = bytes.readUInt32BE(at);
+        if (size === 0) size = bytes.length - at; // runs to the end of the file
+        if (size === 1 && at + 16 <= bytes.length) size = Number(bytes.readBigUInt64BE(at + 8));
+        if (size < 8) break;
+        found.add(type);
+        at += size;
+    }
+    if (!found.has("ftyp")) {
+        throw new Error(`what Google sent is not an MP4 video (${bytes.length} bytes)`);
+    }
+    if (at > bytes.length || !found.has("moov") || !found.has("mdat")) {
+        throw new Error(`the MP4 video is cut off (${bytes.length} bytes)`);
+    }
+}
 
 /** Saves the clip of an interaction that has stopped running. */
 async function finish(
@@ -267,9 +304,7 @@ async function finish(
     try {
         fs.mkdirSync(OUTPUT_DIR, { recursive: true });
         const bytes = clip.data ? Buffer.from(clip.data, "base64") : await download(ai, clip.uri!);
-        if (bytes.toString("latin1", 4, 8) !== "ftyp") {
-            throw new Error(`what Google sent is not an MP4 video (${bytes.length} bytes)`);
-        }
+        checkMp4(bytes);
         fs.writeFileSync(file, bytes);
     } catch (error) {
         try {
@@ -278,7 +313,7 @@ async function finish(
             // The error below matters more: it names the operation.
         }
         throw new Error(
-            `The video was made but could not be saved: ${errorText(error)}\nTo try again, use veo_check_operation_status with operation ID ${job.operationId}.`
+            `The video was made but could not be saved: ${errorText(error)}\nTo try again, use video_status with operation ID ${job.operationId}.`
         );
     }
 
@@ -330,7 +365,7 @@ function describeSaved(video: GeneratedVideo): string {
 // MCP SERVER
 // =============================================================================
 
-const server = new McpServer({ name: "veo-mcp", version: "2.0.0" });
+const server = new McpServer({ name: "video-generation-mcp", version: "3.0.0" });
 
 const seconds = (max: number) => z.coerce.number().int().min(MIN_SECONDS).max(max);
 
@@ -353,7 +388,7 @@ const common = {
 };
 
 server.registerTool(
-    "veo_generate_video",
+    "video_generate",
     {
         description:
             "Generate a video with sound from a text prompt, using Google Gemini Omni Flash. Describe scene, camera, light and sound; put dialogue in quotes. For one shot without cuts, say so in the prompt.",
@@ -383,7 +418,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_generate_from_image",
+    "video_from_image",
     {
         description: "Animate a still image, with sound",
         inputSchema: {
@@ -415,7 +450,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_generate_transition",
+    "video_transition",
     {
         description: "Generate a video that moves from a first frame to a last frame",
         inputSchema: {
@@ -454,7 +489,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_extend_video",
+    "video_extend",
     {
         description:
             "Continue a video made in this session by 3 to 10 seconds, up to 30 seconds in all. Saves a new file.",
@@ -493,7 +528,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_edit_video",
+    "video_edit",
     {
         description:
             'Change a video made in this session with one sentence, for example "Make it snow. Keep everything else the same." Saves a new file. The video can be up to 15 seconds long.',
@@ -526,24 +561,30 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_get_video_history",
-    { description: "List the videos made in this session, newest first" },
+    "video_history",
+    { description: "List the videos of this session, newest first, and generations that are not saved yet" },
     () =>
         respond(() => {
-            if (videoHistory.length === 0) return "No videos have been made in this session yet.";
-            return videoHistory
+            const unsaved = [...pendingJobs.values()].map(
+                (job) =>
+                    `Not saved yet. Do not start it again; use video_status.\nOperation ID: ${job.operationId}\n${describe(job)}`
+            );
+            const saved = videoHistory
                 .slice()
                 .reverse()
                 .map((video) => {
                     const gone = fs.existsSync(video.path) ? "" : " (FILE DELETED)";
                     return `Video ID: ${video.id}${gone}\nSaved to: ${video.path}\n${describe(video)}\nTime: ${video.timestamp.toISOString()}`;
-                })
-                .join("\n\n");
+                });
+            return (
+                [...unsaved, ...saved].join("\n\n") ||
+                "No videos have been made in this session yet."
+            );
         })
 );
 
 server.registerTool(
-    "veo_check_operation_status",
+    "video_status",
     {
         description: "Check a generation started in the background, and save the video when it is ready",
         inputSchema: { operationId: z.string().describe("Operation ID from the start of the generation") },
@@ -555,11 +596,14 @@ server.registerTool(
                 throw new Error(`The video was made, but its file is gone: ${done.path}`);
             }
             if (done) return describeSaved(done);
+            if (deletedOperations.has(operationId)) {
+                throw new Error("The video of this operation was deleted with video_cleanup.");
+            }
 
             const job = pendingJobs.get(operationId);
             if (!job) {
                 throw new Error(
-                    `Unknown operation ID: ${operationId}. It failed, its video was deleted, or it belongs to another session.`
+                    `Unknown operation ID: ${operationId}. It failed, or it belongs to another session.`
                 );
             }
             const ai = getClient();
@@ -573,7 +617,7 @@ server.registerTool(
 );
 
 server.registerTool(
-    "veo_cleanup",
+    "video_cleanup",
     {
         description: "Delete videos made in this session to free disk space",
         inputSchema: {
@@ -594,6 +638,7 @@ server.registerTool(
                 bytes += fs.statSync(video.path, { throwIfNoEntry: false })?.size ?? 0;
                 fs.rmSync(video.path, { force: true });
                 videoHistory.splice(videoHistory.indexOf(video), 1);
+                deletedOperations.add(video.operationId);
             }
             return `Deleted: ${targets.length} video(s)\nSpace freed: ${(bytes / 1024 ** 2).toFixed(2)} MB`;
         })
@@ -605,7 +650,7 @@ server.registerTool(
 
 async function main(): Promise<void> {
     await server.connect(new StdioServerTransport());
-    console.error("Veo MCP server running on stdio");
+    console.error("Video generation MCP server running on stdio");
 }
 
 main().catch((error) => {

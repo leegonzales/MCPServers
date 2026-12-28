@@ -87,10 +87,10 @@ load_keys() {
         fi
     fi
 
-    # Google API Key (for nanobanana + veo)
+    # Google API Key (for nanobanana-mcp + video-generation-mcp)
     if [[ -z "${GOOGLE_API_KEY:-}" ]]; then
         echo ""
-        info "Google API Key — needed for image gen (nanobanana) and video gen (veo)"
+        info "Google API Key — needed for image gen (nanobanana) and video gen (video-generation)"
         info "Get one at: https://aistudio.google.com/"
         read -rp "GOOGLE_API_KEY (or Enter to skip): " GOOGLE_API_KEY
     fi
@@ -223,9 +223,9 @@ build_local_servers() {
         run bash -c "cd '$SCRIPT_DIR/nanobanana-mcp' && npm install --silent && npm run build"
     fi
 
-    if [[ -d "$SCRIPT_DIR/veo-mcp" ]]; then
-        log "  Building veo-mcp..."
-        run bash -c "cd '$SCRIPT_DIR/veo-mcp' && npm install --silent && npm run build"
+    if [[ -d "$SCRIPT_DIR/video-generation-mcp" ]]; then
+        log "  Building video-generation-mcp..."
+        run bash -c "cd '$SCRIPT_DIR/video-generation-mcp' && npm install --silent && npm run build"
     fi
 }
 
@@ -248,17 +248,17 @@ register_servers() {
         fi
     fi
 
-    # 2. veo-mcp (local)
-    if [[ -f "$SCRIPT_DIR/veo-mcp/dist/index.js" ]] || $DRY_RUN; then
-        log "  [2/7] veo-mcp (video generation)"
+    # 2. video-generation-mcp (local)
+    if [[ -f "$SCRIPT_DIR/video-generation-mcp/dist/index.js" ]] || $DRY_RUN; then
+        log "  [2/7] video-generation-mcp (video generation)"
         if [[ -n "${GOOGLE_API_KEY:-}" ]]; then
-            add_server veo-mcp veo-mcp \
+            add_server video-generation-mcp video-generation-mcp \
                 --scope user \
                 --env GOOGLE_API_KEY="$GOOGLE_API_KEY" \
-                -- node "$SCRIPT_DIR/veo-mcp/dist/index.js"
+                -- node "$SCRIPT_DIR/video-generation-mcp/dist/index.js"
         else
             warn "  Skipped — no GOOGLE_API_KEY"
-            SKIPPED+=("veo-mcp")
+            SKIPPED+=("video-generation-mcp")
         fi
     fi
 

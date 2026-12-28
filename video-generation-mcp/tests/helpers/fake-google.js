@@ -14,8 +14,20 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const SERVER = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
 
 export const TEST_KEY = "test-key-not-real-0123456789";
-/** The start of an MP4 file; the server looks no further. */
-export const CLIP = Buffer.from("\0\0\0\x18ftypisom and so on", "latin1");
+/** One box of an MP4 file: its size, its type, its content. */
+export function box(type, content = "") {
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(8 + content.length);
+    return Buffer.concat([head, Buffer.from(type + content, "latin1")]);
+}
+
+/** The boxes that the server looks for, in the order that Google sends them. */
+export const CLIP = Buffer.concat([
+    box("ftyp", "isom"),
+    box("moov", "index"),
+    box("free"),
+    box("mdat", "picture and sound"),
+]);
 
 /** An interaction as the REST API returns it. */
 export function interaction(id, status, video, extra = {}) {
@@ -24,7 +36,7 @@ export function interaction(id, status, video, extra = {}) {
         id,
         status,
         object: "interaction",
-        model: "gemini-omni-1.2-flash",
+        model: "the-model",
         steps: video ? [{ type: "model_output", content }] : [],
         ...extra,
     };
@@ -90,7 +102,7 @@ export async function startRig(env = { GOOGLE_API_KEY: TEST_KEY }) {
     });
     await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
 
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "veo-mcp-test-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "video-generation-mcp-test-"));
     const transport = new StdioClientTransport({
         command: process.execPath,
         args: [SERVER],
@@ -116,6 +128,12 @@ export async function startRig(env = { GOOGLE_API_KEY: TEST_KEY }) {
         async call(name, args = {}) {
             const result = await client.callTool({ name, arguments: args });
             return { text: result.content[0].text, isError: Boolean(result.isError) };
+        },
+        /** The model that the server offers to its callers. */
+        async model() {
+            const { tools } = await client.listTools();
+            const tool = tools.find((t) => t.name === "video_generate");
+            return tool.inputSchema.properties.model.default;
         },
         image(name) {
             const file = path.join(home, name);
