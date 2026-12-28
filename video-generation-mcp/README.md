@@ -20,8 +20,8 @@ This server was called `veo-mcp`. Google shut down the Veo models in the Gemini 
 | `video_history` | List the videos of this session |
 | `video_cleanup` | Delete videos of this session |
 
-Each answer names the file, the length, the resolution and the estimated price. Videos
-are MP4 files in `~/Documents/veo_generated/`.
+Each finished answer names the file, the length, the resolution and the estimated
+price. Videos are MP4 files in `~/Documents/veo_generated/`.
 
 ## Price
 

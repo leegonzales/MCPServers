@@ -14,8 +14,20 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const SERVER = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
 
 export const TEST_KEY = "test-key-not-real-0123456789";
-/** The start of an MP4 file; the server looks no further. */
-export const CLIP = Buffer.from("\0\0\0\x18ftypisom and so on", "latin1");
+/** One box of an MP4 file: its size, its type, its content. */
+export function box(type, content = "") {
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(8 + content.length);
+    return Buffer.concat([head, Buffer.from(type + content, "latin1")]);
+}
+
+/** The boxes that the server looks for, in the order that Google sends them. */
+export const CLIP = Buffer.concat([
+    box("ftyp", "isom"),
+    box("moov", "index"),
+    box("free"),
+    box("mdat", "picture and sound"),
+]);
 
 /** An interaction as the REST API returns it. */
 export function interaction(id, status, video, extra = {}) {

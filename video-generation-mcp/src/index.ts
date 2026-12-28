@@ -71,6 +71,7 @@ interface GeneratedVideo extends Job {
 
 const videoHistory: GeneratedVideo[] = [];
 const pendingJobs = new Map<string, Job>();
+const deletedOperations = new Set<string>();
 
 // =============================================================================
 // HELPERS
@@ -245,6 +246,31 @@ function isRunning(interaction: Interactions.Interaction): boolean {
 
 const FINAL_STATUSES = ["completed", "failed", "cancelled", "incomplete", "budget_exceeded"];
 
+/**
+ * Walks the top-level boxes of an MP4 file. A cut-off file ends inside a box, or
+ * lacks the index (moov) or the picture and sound (mdat).
+ */
+function checkMp4(bytes: Buffer): void {
+    const found = new Set<string>();
+    let at = 0;
+    while (at + 8 <= bytes.length) {
+        const type = bytes.toString("latin1", at + 4, at + 8);
+        if (at === 0 && type !== "ftyp") break;
+        let size = bytes.readUInt32BE(at);
+        if (size === 0) size = bytes.length - at; // runs to the end of the file
+        if (size === 1 && at + 16 <= bytes.length) size = Number(bytes.readBigUInt64BE(at + 8));
+        if (size < 8) break;
+        found.add(type);
+        at += size;
+    }
+    if (!found.has("ftyp")) {
+        throw new Error(`what Google sent is not an MP4 video (${bytes.length} bytes)`);
+    }
+    if (at > bytes.length || !found.has("moov") || !found.has("mdat")) {
+        throw new Error(`the MP4 video is cut off (${bytes.length} bytes)`);
+    }
+}
+
 /** Saves the clip of an interaction that has stopped running. */
 async function finish(
     ai: GoogleGenAI,
@@ -268,9 +294,7 @@ async function finish(
     try {
         fs.mkdirSync(OUTPUT_DIR, { recursive: true });
         const bytes = clip.data ? Buffer.from(clip.data, "base64") : await download(ai, clip.uri!);
-        if (bytes.toString("latin1", 4, 8) !== "ftyp") {
-            throw new Error(`what Google sent is not an MP4 video (${bytes.length} bytes)`);
-        }
+        checkMp4(bytes);
         fs.writeFileSync(file, bytes);
     } catch (error) {
         try {
@@ -556,11 +580,14 @@ server.registerTool(
                 throw new Error(`The video was made, but its file is gone: ${done.path}`);
             }
             if (done) return describeSaved(done);
+            if (deletedOperations.has(operationId)) {
+                throw new Error("The video of this operation was deleted with video_cleanup.");
+            }
 
             const job = pendingJobs.get(operationId);
             if (!job) {
                 throw new Error(
-                    `Unknown operation ID: ${operationId}. It failed, its video was deleted, or it belongs to another session.`
+                    `Unknown operation ID: ${operationId}. It failed, or it belongs to another session.`
                 );
             }
             const ai = getClient();
@@ -595,6 +622,7 @@ server.registerTool(
                 bytes += fs.statSync(video.path, { throwIfNoEntry: false })?.size ?? 0;
                 fs.rmSync(video.path, { force: true });
                 videoHistory.splice(videoHistory.indexOf(video), 1);
+                deletedOperations.add(video.operationId);
             }
             return `Deleted: ${targets.length} video(s)\nSpace freed: ${(bytes / 1024 ** 2).toFixed(2)} MB`;
         })

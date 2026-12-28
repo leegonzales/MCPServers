@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
-import { CLIP, TEST_KEY, inlineClip, interaction, savedPath, startRig } from "./helpers/fake-google.js";
+import { CLIP, TEST_KEY, box, inlineClip, interaction, savedPath, startRig } from "./helpers/fake-google.js";
 
 let rig;
 
@@ -133,6 +133,15 @@ describe("background, status, history and cleanup", () => {
         assert.match((await rig.call("video_cleanup", { all: true })).text, /Deleted: 1/);
         assert.ok(!fs.existsSync(second));
     });
+
+    it("says that the video was deleted when its status is asked after a cleanup", async () => {
+        await rig.call("video_generate", { prompt: "a kite" });
+        await rig.call("video_cleanup", { all: true });
+        const { text, isError } = await rig.call("video_status", { operationId: "v1_1" });
+        assert.ok(isError);
+        assert.match(text, /was deleted with video_cleanup/);
+        assert.equal(rig.fake.requests.length, 1, "it asks Google nothing");
+    });
 });
 
 describe("download by address", () => {
@@ -182,6 +191,34 @@ describe("download by address", () => {
             }
         }
         assert.deepEqual(fs.readdirSync(rig.outputDir), []);
+    });
+
+    it("refuses a cut-off MP4 and keeps the paid clip reachable", async () => {
+        const noPicture = Buffer.concat([box("ftyp", "isom"), box("moov", "index")]);
+        for (const bytes of [CLIP.subarray(0, 14), CLIP.subarray(0, -1), noPicture]) {
+            rig.fake.create = () => ({ json: interaction("v1_c", "completed", { uri }) });
+            rig.fake.download = () => ({ bytes });
+            const { text, isError } = await rig.call("video_generate", { prompt: "a kite" });
+            assert.ok(isError, text);
+            assert.match(text, /MP4 video is cut off/);
+            assert.match(text, /video_status with operation ID v1_c/);
+            assert.deepEqual(fs.readdirSync(rig.outputDir), []);
+        }
+    });
+
+    it("accepts an MP4 with a 64-bit box size, or a last box that runs to the end", async () => {
+        const long = box("mdat", "\0\0\0\0\0\0\0\x15video");
+        long.writeUInt32BE(1);
+        const open = box("mdat", "video");
+        open.writeUInt32BE(0);
+        for (const last of [long, open]) {
+            const bytes = Buffer.concat([box("ftyp", "isom"), box("moov", "index"), last]);
+            rig.fake.create = () => ({ json: interaction("v1_b", "completed", { uri }) });
+            rig.fake.download = () => ({ bytes });
+            const { text, isError } = await rig.call("video_generate", { prompt: "a kite" });
+            assert.ok(!isError, text);
+            assert.deepEqual(fs.readFileSync(savedPath(text)), bytes);
+        }
     });
 
     it("keeps the paid clip reachable when the download fails or breaks off", async () => {
